@@ -30,6 +30,8 @@ pub struct RuntimeConfig {
     pub tab_history_max_chunk_bytes: usize,
     pub tab_history_max_lookup_selectors: usize,
     pub tab_history_observation_update_interval_sec: u64,
+    /// Tab 历史过期清理的执行周期(秒);`TEAMVIEWER_TAB_HISTORY_PRUNE_INTERVAL_SEC`,默认 3600。
+    pub tab_history_prune_interval_sec: u64,
     /// 下行 zstd 压缩级别(可靠流与 datagram 独立压缩共用);`TEAMVIEWER_ZSTD_LEVEL`,
     /// 默认 3,越界钳到 1..=22。纯发送端决策,zstd 帧自描述,无需协商。
     pub zstd_compression_level: i32,
@@ -135,6 +137,14 @@ fn env_bool(name: &str) -> Option<bool> {
             "1" | "true" | "yes" | "on"
         )
     })
+}
+
+/// 读取 u64 环境变量;缺省或非法时回退 `default`,合法时钳到 `minimum..=maximum`。
+fn env_u64(name: &str, default: u64, minimum: u64, maximum: u64) -> u64 {
+    env_string(name)
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(default)
+        .clamp(minimum, maximum)
 }
 
 const MAX_WT_IDENTITIES: usize = 16;
@@ -449,8 +459,18 @@ impl RuntimeConfig {
             tab_report_timeout_sec: parsed.protocol.tab_report_timeout_sec.clamp(5, 600),
             same_server_filter_enabled: parsed.features.same_server_filter_enabled,
             tab_history_enabled: parsed.tab_history.enabled,
-            tab_history_retention_days: parsed.tab_history.retention_days.min(36_500),
-            tab_history_delta_retention_days: parsed.tab_history.delta_retention_days.min(36_500),
+            tab_history_retention_days: env_u64(
+                "TEAMVIEWER_TAB_HISTORY_RETENTION_DAYS",
+                u64::from(parsed.tab_history.retention_days),
+                0,
+                36_500,
+            ) as u32,
+            tab_history_delta_retention_days: env_u64(
+                "TEAMVIEWER_TAB_HISTORY_DELTA_RETENTION_DAYS",
+                u64::from(parsed.tab_history.delta_retention_days),
+                0,
+                36_500,
+            ) as u32,
             tab_history_default_chunk_entries: parsed
                 .tab_history
                 .default_chunk_entries
@@ -461,10 +481,18 @@ impl RuntimeConfig {
                 .max_chunk_bytes
                 .clamp(16 * 1024, 1024 * 1024),
             tab_history_max_lookup_selectors: parsed.tab_history.max_lookup_selectors.clamp(1, 512),
-            tab_history_observation_update_interval_sec: parsed
-                .tab_history
-                .observation_update_interval_sec
-                .clamp(1, 86_400),
+            tab_history_observation_update_interval_sec: env_u64(
+                "TEAMVIEWER_TAB_HISTORY_OBSERVATION_INTERVAL_SEC",
+                parsed.tab_history.observation_update_interval_sec,
+                1,
+                86_400,
+            ),
+            tab_history_prune_interval_sec: env_u64(
+                "TEAMVIEWER_TAB_HISTORY_PRUNE_INTERVAL_SEC",
+                3_600,
+                60,
+                86_400,
+            ),
             zstd_compression_level: Self::resolve_zstd_level(
                 env_string("TEAMVIEWER_ZSTD_LEVEL").as_deref(),
             ),

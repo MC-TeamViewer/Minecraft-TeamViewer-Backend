@@ -52,10 +52,15 @@ async fn main() -> anyhow::Result<()> {
     let config = Arc::new(RuntimeConfig::load());
     let tab_history = Arc::new(TabHistoryStore::new(db.clone()));
     tab_history.initialize().await?;
+    tab_history.set_observation_interval_sec(config.tab_history_observation_update_interval_sec);
     let relationships = Arc::new(RelationshipStore::new(db.clone()));
     relationships.initialize().await?;
     let metrics = Arc::new(Metrics::default());
     tokio::spawn(flush_traffic_loop(db.clone(), metrics.clone()));
+    tokio::spawn(tab_history_maintenance_loop(
+        tab_history.clone(),
+        config.clone(),
+    ));
     let relay = RelayHandle::spawn(config.clone());
     #[cfg(feature = "memory-debug")]
     let resource_debug = Some(
@@ -157,6 +162,34 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     info!("shutdown signal received");
+}
+
+/// Tab 历史过期清理循环。首次 tick 立即触发,因此启动时即执行一次。
+async fn tab_history_maintenance_loop(store: Arc<TabHistoryStore>, config: Arc<RuntimeConfig>) {
+    let period = std::time::Duration::from_secs(config.tab_history_prune_interval_sec.max(60));
+    let mut interval = tokio::time::interval(period);
+    loop {
+        interval.tick().await;
+        match store
+            .prune(
+                config.tab_history_retention_days,
+                config.tab_history_delta_retention_days,
+            )
+            .await
+        {
+            Ok(report) => {
+                if report.total() > 0 {
+                    tracing::info!(
+                        deltas = report.deltas,
+                        revisions = report.revisions,
+                        entries = report.entries,
+                        "pruned expired tab history"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(%error, "failed to prune tab history"),
+        }
+    }
 }
 
 async fn flush_traffic_loop(db: sqlx::SqlitePool, metrics: Arc<Metrics>) {

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use anyhow::Context;
 use serde_json::{Map, Value, json};
@@ -18,6 +19,10 @@ pub const DEFAULT_CHUNK_ENTRIES: usize = 256;
 pub const MAX_CHUNK_ENTRIES: usize = 512;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 pub const MAX_LOOKUP_SELECTORS: usize = 128;
+/// 标签未变时刷新 `last_observed_at` 的最小间隔;默认 300 秒。
+pub const DEFAULT_OBSERVATION_INTERVAL_MS: i64 = 300_000;
+/// 过期清理单批删除行数,避免长事务撑大 WAL。
+const PRUNE_BATCH_ROWS: usize = 50_000;
 
 pub struct SyncResult {
     pub mode: i32,
@@ -27,9 +32,24 @@ pub struct SyncResult {
     pub reset_reason: Option<i32>,
 }
 
+/// 一次过期清理的结果。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pub deltas: u64,
+    pub revisions: u64,
+    pub entries: u64,
+}
+
+impl PruneReport {
+    pub fn total(&self) -> u64 {
+        self.deltas + self.revisions + self.entries
+    }
+}
+
 pub struct TabHistoryStore {
     db: SqlitePool,
     writes: Mutex<()>,
+    observation_interval_ms: AtomicI64,
 }
 
 impl TabHistoryStore {
@@ -37,7 +57,19 @@ impl TabHistoryStore {
         Self {
             db,
             writes: Mutex::new(()),
+            observation_interval_ms: AtomicI64::new(DEFAULT_OBSERVATION_INTERVAL_MS),
         }
+    }
+
+    /// 设置「标签未变时刷新 lastObserved 的最小间隔」;用于把配置接到写入路径。
+    pub fn set_observation_interval_sec(&self, seconds: u64) {
+        let millis = (seconds.max(1) as i64).saturating_mul(1_000);
+        self.observation_interval_ms
+            .store(millis, Ordering::Relaxed);
+    }
+
+    fn observation_interval_ms(&self) -> i64 {
+        self.observation_interval_ms.load(Ordering::Relaxed)
     }
 
     pub async fn initialize(&self) -> anyhow::Result<()> {
@@ -171,18 +203,32 @@ impl TabHistoryStore {
             let label_changed = row
                 .as_ref()
                 .is_none_or(|row| row.get::<String, _>("label_signature") != signature);
-            if let Some(row) = &row
-                && !label_changed
-                && observed_at_ms - row.get::<i64, _>("last_observed_at") < 300_000
-            {
-                continue;
-            }
             let first_at = if label_changed {
                 observed_at_ms
             } else {
                 row.as_ref()
                     .map_or(observed_at_ms, |row| row.get("label_first_observed_at"))
             };
+            if !label_changed {
+                // 标签内容未变:只按间隔刷新 last_observed_at。
+                // 不重算 etag、不写 delta、不推进 revision —— 否则每次心跳都会
+                // 制造一条完整快照增量,空闲服务器也会无限膨胀。
+                let Some(row) = row.as_ref() else { continue };
+                let last_seen: i64 = row.get("last_observed_at");
+                if observed_at_ms - last_seen < self.observation_interval_ms() {
+                    continue;
+                }
+                sqlx::query(
+                    "UPDATE tab_history_entries SET last_observed_at = ? \
+                     WHERE room_code = ? AND player_uuid = ?",
+                )
+                .bind(observed_at_ms)
+                .bind(room)
+                .bind(&player_uuid)
+                .execute(&mut *transaction)
+                .await?;
+                continue;
+            }
             let etag = entry_etag(&player_value, first_at, observed_at_ms)?;
             let entry = TabHistoryEntry {
                 player: Some(player.clone()),
@@ -492,6 +538,76 @@ impl TabHistoryStore {
         }
         transaction.commit().await?;
         Ok(deleted)
+    }
+
+    /// 按保留策略清理过期数据。
+    ///
+    /// - `retention_days`:玩家标签(entries)保留天数,`0` 表示永久保留。
+    /// - `delta_retention_days`:增量日志(deltas/revisions)保留天数,`0` 表示永久保留。
+    ///
+    /// 每个房间的 head revision 行恒被保留,保证 `sync()` 的 base 校验可用。
+    pub async fn prune(
+        &self,
+        retention_days: u32,
+        delta_retention_days: u32,
+    ) -> anyhow::Result<PruneReport> {
+        let mut report = PruneReport::default();
+        if retention_days == 0 && delta_retention_days == 0 {
+            return Ok(report);
+        }
+        let now_ms = unix_millis();
+        // 与写入路径互斥,避免清理过程中插进新行。
+        let _guard = self.writes.lock().await;
+
+        if delta_retention_days > 0 {
+            let cutoff = now_ms - i64::from(delta_retention_days) * 86_400_000;
+            loop {
+                let deleted = sqlx::query(
+                    "DELETE FROM tab_history_deltas WHERE rowid IN (\
+                     SELECT rowid FROM tab_history_deltas WHERE occurred_at < ? LIMIT ?)",
+                )
+                .bind(cutoff)
+                .bind(PRUNE_BATCH_ROWS as i64)
+                .execute(&self.db)
+                .await?
+                .rows_affected();
+                report.deltas += deleted;
+                if deleted < PRUNE_BATCH_ROWS as u64 {
+                    break;
+                }
+            }
+            // 只清早于 cutoff 且不是 head 的 revision 行。
+            report.revisions = sqlx::query(
+                "DELETE FROM tab_history_revisions WHERE created_at < ? AND revision < (\
+                 SELECT h.revision FROM tab_history_heads h \
+                 WHERE h.room_code = tab_history_revisions.room_code)",
+            )
+            .bind(cutoff)
+            .execute(&self.db)
+            .await?
+            .rows_affected();
+        }
+
+        if retention_days > 0 {
+            let cutoff = now_ms - i64::from(retention_days) * 86_400_000;
+            loop {
+                let deleted = sqlx::query(
+                    "DELETE FROM tab_history_entries WHERE rowid IN (\
+                     SELECT rowid FROM tab_history_entries WHERE last_observed_at < ? LIMIT ?)",
+                )
+                .bind(cutoff)
+                .bind(PRUNE_BATCH_ROWS as i64)
+                .execute(&self.db)
+                .await?
+                .rows_affected();
+                report.entries += deleted;
+                if deleted < PRUNE_BATCH_ROWS as u64 {
+                    break;
+                }
+            }
+        }
+
+        Ok(report)
     }
 }
 
@@ -979,6 +1095,309 @@ mod tests {
                 .display_name
                 .as_deref(),
             Some("[Official] Alice")
+        );
+    }
+
+    async fn store() -> TabHistoryStore {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let store = TabHistoryStore::new(db);
+        store.initialize().await.unwrap();
+        store
+    }
+
+    fn player(uuid: &str, name: &str) -> TabPlayerEntry {
+        TabPlayerEntry {
+            uuid: Some(uuid.to_owned()),
+            name: Some(name.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    async fn count(store: &TabHistoryStore, table: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+            .fetch_one(&store.db)
+            .await
+            .unwrap()
+    }
+
+    async fn head_revision(store: &TabHistoryStore, room: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM tab_history_heads WHERE room_code = ?")
+            .bind(room)
+            .fetch_optional(&store.db)
+            .await
+            .unwrap()
+            .unwrap_or(0)
+    }
+
+    async fn last_observed(store: &TabHistoryStore, room: &str, uuid: &str) -> i64 {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT last_observed_at FROM tab_history_entries WHERE room_code = ? AND player_uuid = ?",
+        )
+        .bind(room)
+        .bind(uuid)
+        .fetch_one(&store.db)
+        .await
+        .unwrap()
+    }
+
+    async fn etag(store: &TabHistoryStore, room: &str, uuid: &str) -> Vec<u8> {
+        sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT etag_sha256 FROM tab_history_entries WHERE room_code = ? AND player_uuid = ?",
+        )
+        .bind(room)
+        .bind(uuid)
+        .fetch_one(&store.db)
+        .await
+        .unwrap()
+    }
+
+    const UUID_A: &str = "00000000-0000-0000-0000-0000000000a1";
+
+    /// 标签未变时,超过观测间隔的重复上报只刷新 last_observed_at,
+    /// 不得产生 delta、不得推进 revision。
+    #[tokio::test]
+    async fn observation_refresh_does_not_write_delta_or_bump_revision() {
+        let store = store().await;
+        store.set_observation_interval_sec(300);
+        let tab = vec![player(UUID_A, "Alice")];
+
+        store.upsert_players("room", &tab, 1_000_000).await.unwrap();
+        let revision_after_first = head_revision(&store, "room").await;
+        let deltas_after_first = count(&store, "tab_history_deltas").await;
+        assert_eq!(deltas_after_first, 1, "首次上报应写一条 delta");
+
+        // 间隔内重复上报:完全跳过
+        store.upsert_players("room", &tab, 1_100_000).await.unwrap();
+        assert_eq!(
+            count(&store, "tab_history_deltas").await,
+            deltas_after_first,
+            "间隔内的重复上报不应写 delta"
+        );
+        assert_eq!(last_observed(&store, "room", UUID_A).await, 1_000_000);
+
+        // 超过 300 秒的重复上报:只刷新时间,不写 delta、不动 revision
+        let observed = 1_000_000 + 400_000;
+        store.upsert_players("room", &tab, observed).await.unwrap();
+        assert_eq!(
+            count(&store, "tab_history_deltas").await,
+            deltas_after_first,
+            "标签未变时不得新增 delta"
+        );
+        assert_eq!(
+            head_revision(&store, "room").await,
+            revision_after_first,
+            "标签未变时不得推进 revision"
+        );
+        assert_eq!(
+            last_observed(&store, "room", UUID_A).await,
+            observed,
+            "last_observed_at 应被刷新"
+        );
+    }
+
+    /// 观测刷新不得改写 etag —— 否则 head digest 会与客户端缓存的 etag 集合脱节。
+    #[tokio::test]
+    async fn observation_refresh_preserves_etag_and_head_digest() {
+        let store = store().await;
+        store.set_observation_interval_sec(300);
+        let tab = vec![player(UUID_A, "Alice")];
+        store.upsert_players("room", &tab, 1_000_000).await.unwrap();
+        let etag_before = etag(&store, "room", UUID_A).await;
+        let digest_before = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT digest_sha256 FROM tab_history_heads WHERE room_code = ?",
+        )
+        .bind("room")
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+
+        store
+            .upsert_players("room", &tab, 1_000_000 + 400_000)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            etag(&store, "room", UUID_A).await,
+            etag_before,
+            "etag 不应因观测刷新而改变"
+        );
+        let digest_after = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT digest_sha256 FROM tab_history_heads WHERE room_code = ?",
+        )
+        .bind("room")
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+        assert_eq!(digest_after, digest_before, "head digest 不应变化");
+    }
+
+    /// 标签真变化时,仍必须写 delta 并推进 revision。
+    #[tokio::test]
+    async fn label_change_still_writes_delta_and_bumps_revision() {
+        let store = store().await;
+        store.set_observation_interval_sec(300);
+        store
+            .upsert_players("room", &[player(UUID_A, "Alice")], 1_000_000)
+            .await
+            .unwrap();
+        let revision_before = head_revision(&store, "room").await;
+        let deltas_before = count(&store, "tab_history_deltas").await;
+
+        // 改名 = 标签变化,即便在观测间隔内也必须落盘
+        store
+            .upsert_players("room", &[player(UUID_A, "Bob")], 1_000_100)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            count(&store, "tab_history_deltas").await,
+            deltas_before + 1,
+            "标签变化应写 delta"
+        );
+        assert!(
+            head_revision(&store, "room").await > revision_before,
+            "标签变化应推进 revision"
+        );
+
+        // 客户端可拿到这条变更
+        let (_, results) = store
+            .lookup(
+                "room",
+                &[TabHistoryLookupSelector {
+                    selector: Some(tab_history_lookup_selector::Selector::Uuid(
+                        UUID_A.to_owned(),
+                    )),
+                }],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            results[0].entries[0]
+                .player
+                .as_ref()
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("Bob")
+        );
+    }
+
+    /// prune 按 delta_retention_days 删除过期增量,并保留每个 room 的 head revision。
+    #[tokio::test]
+    async fn prune_deletes_expired_deltas_and_keeps_head_revision() {
+        let store = store().await;
+        let now = unix_millis();
+        let old = now - 40 * 86_400_000; // 40 天前
+
+        store
+            .upsert_players("room", &[player(UUID_A, "Alice")], old)
+            .await
+            .unwrap();
+        store
+            .upsert_players("room", &[player(UUID_A, "Bob")], now)
+            .await
+            .unwrap();
+        assert_eq!(count(&store, "tab_history_deltas").await, 2);
+
+        let report = store.prune(400, 30).await.unwrap();
+        assert_eq!(report.deltas, 1, "应删除 40 天前的那条 delta");
+        assert_eq!(count(&store, "tab_history_deltas").await, 1);
+
+        // head revision 行必须保留,否则 sync 的 base 校验会失效
+        let head = head_revision(&store, "room").await;
+        let kept: i64 = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM tab_history_revisions WHERE room_code = ? AND revision = ?",
+        )
+        .bind("room")
+        .bind(head)
+        .fetch_one(&store.db)
+        .await
+        .unwrap();
+        assert_eq!(kept, 1, "head revision 应被保留");
+
+        // 玩家标签不被误删(保留 400 天)
+        assert_eq!(count(&store, "tab_history_entries").await, 1);
+    }
+
+    /// 保留天数为 0 表示永久保留,prune 不得删除任何数据。
+    #[tokio::test]
+    async fn prune_honours_zero_as_forever() {
+        let store = store().await;
+        let old = unix_millis() - 400 * 86_400_000;
+        store
+            .upsert_players("room", &[player(UUID_A, "Alice")], old)
+            .await
+            .unwrap();
+        store
+            .upsert_players("room", &[player(UUID_A, "Bob")], old + 1)
+            .await
+            .unwrap();
+
+        let report = store.prune(0, 0).await.unwrap();
+        assert_eq!(report, PruneReport::default(), "0 表示永久保留");
+        assert_eq!(count(&store, "tab_history_deltas").await, 2);
+        assert_eq!(count(&store, "tab_history_entries").await, 1);
+    }
+
+    /// 清理掉全部 delta 后,老 revision 的客户端应收到 DeltaExpired 并能全量回退。
+    #[tokio::test]
+    async fn sync_after_prune_returns_delta_expired_then_full() {
+        let store = store().await;
+        let now = unix_millis();
+        store
+            .upsert_players("room", &[player(UUID_A, "Alice")], now - 40 * 86_400_000)
+            .await
+            .unwrap();
+        let stale_revision = head_revision(&store, "room").await;
+        store
+            .upsert_players("room", &[player(UUID_A, "Bob")], now)
+            .await
+            .unwrap();
+
+        store.prune(400, 30).await.unwrap();
+
+        // 不允许 full 回退时,应明确告知增量基线已失效。
+        // 清理会同时删掉旧 revision 行,因此实际命中 BaseUnknown 或 DeltaExpired
+        // 都属预期——两者对客户端等价:自动改走全量。
+        let result = store
+            .sync(
+                "room",
+                TabHistorySyncMode::Delta as i32,
+                Some(stale_revision as u64),
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                result.reset_reason,
+                Some(reason)
+                    if reason == TabHistoryResetReason::DeltaExpired as i32
+                        || reason == TabHistoryResetReason::BaseUnknown as i32
+            ),
+            "清理后旧基线必须被判定为失效,实际 reset_reason={:?}",
+            result.reset_reason
+        );
+        assert!(result.upsert.is_empty(), "增量不可用时不得返回任何 upsert");
+
+        // 允许回退时,应转为全量并带出当前全部标签
+        let fallback = store
+            .sync(
+                "room",
+                TabHistorySyncMode::Delta as i32,
+                Some(stale_revision as u64),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback.mode, TabHistorySyncMode::Full as i32);
+        assert_eq!(fallback.reset_reason, None);
+        assert_eq!(fallback.upsert.len(), 1);
+        assert_eq!(
+            fallback.upsert[0].player.as_ref().unwrap().name.as_deref(),
+            Some("Bob")
         );
     }
 }

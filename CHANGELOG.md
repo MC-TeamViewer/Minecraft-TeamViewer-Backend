@@ -5,6 +5,43 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。Backend 版本与网络协议版本分别演进；版本标题中的
 `protoX.Y.Z` 表示该 Backend 发布时使用的协议版本，而不是 Backend 版本的一部分。
 
+## [Unreleased]
+
+### 修复
+
+- **Tab 历史增量表无界膨胀**(实测 44.8 天写出 987 万行 / 5.0 GB,折合约 41 GB/年):
+  1. **观测刷新不再写增量**。此前「标签未变且距上次 ≥300 s」会整条重写 entry 并落一条
+     完整快照 delta,把「刷新最后观测时间」放大成「完整增量写入」。现在该路径只
+     `UPDATE tab_history_entries.last_observed_at`,不重算 etag、不写 delta、
+     不推进 revision —— head digest 保持不变,客户端无感知。
+  2. **`retentionDays` / `deltaRetentionDays` 从声明变为实际执行**。新增
+     `TabHistoryStore::prune()`,按配置删除过期 deltas / revisions / entries
+     (保留每个房间的 head revision 以保证 `sync()` 基线校验可用),
+     并由 `tab_history_maintenance_loop` 启动时及每
+     `tabHistory.pruneIntervalSec`(默认 3600 s)执行一次。分批删除(每批 5 万行),
+     避免长事务撑大 WAL。`0` 仍表示永久保留。
+  3. 清理同时移除旧 revision 行,因此过期客户端会命中 `BaseUnknown` 或
+     `DeltaExpired`,两者均触发既有的全量回退路径。
+
+### 新增
+
+- 环境变量覆盖:`TEAMVIEWER_TAB_HISTORY_RETENTION_DAYS`、
+  `TEAMVIEWER_TAB_HISTORY_DELTA_RETENTION_DAYS`、
+  `TEAMVIEWER_TAB_HISTORY_OBSERVATION_INTERVAL_SEC`、
+  `TEAMVIEWER_TAB_HISTORY_PRUNE_INTERVAL_SEC`。
+- 配置项 `tabHistory.pruneIntervalSec`(默认 3600,钳 60..86400)。
+
+### 移除
+
+- `TEAMVIEWER_AUDIT_RETENTION_DAYS` / `TEAMVIEWER_HOURLY_RETENTION_DAYS` /
+  `TEAMVIEWER_DAILY_RETENTION_DAYS` 三个环境变量:Binary 从未读取,属纯配置噪音。
+
+### 网络协议
+
+- 无变更。protobuf 字段定义、wire format、etag 计算方式与 digest 算法均未改动,
+  已核对 Java 客户端(`NetworkManager.java`)与 Web 脚本(`wsClient.ts`)的
+  digest 计算与 full-fallback 行为,老客户端无需升级。
+
 ## [1.2.0-alpha.14-proto0.9.0] - 2026-09-11
 
 ### 修复
