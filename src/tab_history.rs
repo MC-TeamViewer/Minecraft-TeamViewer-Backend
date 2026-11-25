@@ -576,11 +576,15 @@ impl TabHistoryStore {
                     break;
                 }
             }
-            // 只清早于 cutoff 且不是 head 的 revision 行。
+            // 只清早于 cutoff 的 revision 行,并保留每个房间的 head。
+            // 用 NOT EXISTS 而非 `revision < (SELECT ...)`:房间被整体删除后
+            // heads 里没有对应行,标量子查询会返回 NULL 使条件恒假,
+            // 导致孤儿 revision 永久残留。
             report.revisions = sqlx::query(
-                "DELETE FROM tab_history_revisions WHERE created_at < ? AND revision < (\
-                 SELECT h.revision FROM tab_history_heads h \
-                 WHERE h.room_code = tab_history_revisions.room_code)",
+                "DELETE FROM tab_history_revisions WHERE created_at < ? AND NOT EXISTS (\
+                 SELECT 1 FROM tab_history_heads h \
+                 WHERE h.room_code = tab_history_revisions.room_code \
+                 AND h.revision >= tab_history_revisions.revision)",
             )
             .bind(cutoff)
             .execute(&self.db)
@@ -1339,22 +1343,65 @@ mod tests {
         assert_eq!(count(&store, "tab_history_entries").await, 1);
     }
 
-    /// 清理掉全部 delta 后,老 revision 的客户端应收到 DeltaExpired 并能全量回退。
+    /// 房间被整体删除后,其 revisions 成了没有 heads 对应的孤儿,
+    /// 也必须能被 prune 清掉(标量子查询返回 NULL 会漏删)。
+    #[tokio::test]
+    async fn prune_removes_orphan_revisions_without_head() {
+        let store = store().await;
+        let old = unix_millis() - 40 * 86_400_000;
+        store
+            .upsert_players("ghost", &[player(UUID_A, "Alice")], old)
+            .await
+            .unwrap();
+        let revision = head_revision(&store, "ghost").await;
+        assert!(revision > 0);
+
+        // 模拟房间清理:只删 heads,revisions 变成孤儿
+        sqlx::query("DELETE FROM tab_history_heads WHERE room_code = ?")
+            .bind("ghost")
+            .execute(&store.db)
+            .await
+            .unwrap();
+
+        let report = store.prune(400, 30).await.unwrap();
+        assert!(
+            report.revisions >= 1,
+            "孤儿 revision 应被清理,实际删除 {} 行",
+            report.revisions
+        );
+        let left: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM tab_history_revisions WHERE room_code = ?")
+                .bind("ghost")
+                .fetch_one(&store.db)
+                .await
+                .unwrap();
+        assert_eq!(left, 0, "孤儿 revision 不得残留");
+    }
+
+    /// 清理掉客户端所需的全部 delta 后,老 revision 的基线应被判定为失效,
+    /// 并能在允许回退时自动转全量。
     #[tokio::test]
     async fn sync_after_prune_returns_delta_expired_then_full() {
         let store = store().await;
         let now = unix_millis();
+        // 两次写入都落在 delta 保留窗口之外,保证 prune 后增量区完全为空。
         store
             .upsert_players("room", &[player(UUID_A, "Alice")], now - 40 * 86_400_000)
             .await
             .unwrap();
         let stale_revision = head_revision(&store, "room").await;
         store
-            .upsert_players("room", &[player(UUID_A, "Bob")], now)
+            .upsert_players("room", &[player(UUID_A, "Bob")], now - 35 * 86_400_000)
             .await
             .unwrap();
 
-        store.prune(400, 30).await.unwrap();
+        let report = store.prune(400, 30).await.unwrap();
+        assert_eq!(
+            count(&store, "tab_history_deltas").await,
+            0,
+            "保留窗口外的 delta 应被清空"
+        );
+        assert!(report.deltas >= 1);
 
         // 不允许 full 回退时,应明确告知增量基线已失效。
         // 清理会同时删掉旧 revision 行,因此实际命中 BaseUnknown 或 DeltaExpired
