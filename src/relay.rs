@@ -48,6 +48,7 @@ pub struct StateFrame {
     pub digest: Option<Arc<[u8]>>,
     pub snapshot: Arc<SnapshotFull>,
     pub battle_revision: u64,
+    pub positions_refreshed: bool,
 }
 
 /// movement datagram 单帧 patch 编码上限。1024B + 4B 长度前缀落在 QUIC 初版
@@ -68,6 +69,7 @@ pub struct MovementBatch {
 
 pub struct RegisterConnection {
     pub id: String,
+    pub session_id: Uuid,
     pub room: String,
     pub protocol: ProtocolProfile,
     pub kind: ConnectionKind,
@@ -88,22 +90,29 @@ pub enum RelayEvent {
     Register(RegisterConnection),
     Disconnect {
         id: String,
+        session_id: Uuid,
     },
     Delivered {
         id: String,
+        session_id: Uuid,
         revision: u64,
         snapshot: Arc<SnapshotFull>,
         battle_revision: u64,
+        positions_refreshed: bool,
     },
     PlayerReport {
         id: String,
+        session_id: Uuid,
         report: Box<PlayerReportBundle>,
+        datagram: bool,
     },
     Resync {
         id: String,
+        session_id: Uuid,
     },
     BattleChunkMeta {
         id: String,
+        session_id: Uuid,
         battle_chunks: Vec<BattleChunkRef>,
     },
     WebMapCommand {
@@ -112,6 +121,7 @@ pub enum RelayEvent {
     },
     TabHistorySubscription {
         id: String,
+        session_id: Uuid,
         enabled: bool,
     },
     TabHistoryChanged {
@@ -119,6 +129,8 @@ pub enum RelayEvent {
         head: TabHistoryHead,
     },
     ReportPolicyUpdate {
+        id: String,
+        session_id: Uuid,
         room: String,
         policy: crate::proto::teamviewer::v1::PlayerReportPolicy,
     },
@@ -297,6 +309,7 @@ impl RelayHandle {
 }
 
 struct Connection {
+    session_id: Uuid,
     room: String,
     protocol: ProtocolProfile,
     kind: ConnectionKind,
@@ -334,6 +347,7 @@ impl<T> Timed<T> {
 struct SourceState {
     room: String,
     players: HashMap<String, Timed<PlayerData>>,
+    player_sequences: HashMap<String, u64>,
     entities: HashMap<String, Timed<EntityData>>,
     waypoints: HashMap<String, Timed<WaypointData>>,
     last_seen_players: HashMap<String, Timed<LastSeenPlayerData>>,
@@ -828,7 +842,9 @@ impl Relay {
                     }
                     self.send_preexpiry_refresh_requests(now);
                     let state_dirty = self.dirty;
-                    if state_dirty || self.digest_due(now) {
+                    if state_dirty || self.digest_due(now) || self.connections.values().any(|connection| {
+                        connection.unreliable_positions && self.position_refresh_due(connection, now)
+                    }) {
                         self.broadcast(now, state_dirty);
                         self.dirty = false;
                     }
@@ -844,9 +860,16 @@ impl Relay {
     fn handle_event(&mut self, event: RelayEvent) {
         match event {
             RelayEvent::Register(register) => {
+                if let Some(previous) = self.connections.get(&register.id) {
+                    self.handle_event(RelayEvent::Disconnect {
+                        id: register.id.clone(),
+                        session_id: previous.session_id,
+                    });
+                }
                 self.connections.insert(
                     register.id,
                     Connection {
+                        session_id: register.session_id,
                         room: register.room,
                         protocol: register.protocol,
                         kind: register.kind,
@@ -871,7 +894,10 @@ impl Relay {
                 self.update_player_connection_count();
                 self.dirty = true;
             }
-            RelayEvent::Disconnect { id } => {
+            RelayEvent::Disconnect { id, session_id } => {
+                if !self.is_current_session(&id, session_id) {
+                    return;
+                }
                 let disconnected = self.connections.remove(&id);
                 if let Some(connection) = disconnected
                     && connection.kind == ConnectionKind::ExternalSource
@@ -913,6 +939,7 @@ impl Relay {
                         || !source.tab_players.is_empty()
                         || !source.battle_chunks.is_empty();
                     source.players.clear();
+                    source.player_sequences.clear();
                     source.entities.clear();
                     source.waypoints.clear();
                     source.tab_players.clear();
@@ -929,36 +956,63 @@ impl Relay {
             }
             RelayEvent::Delivered {
                 id,
+                session_id,
                 revision,
                 snapshot,
                 battle_revision,
+                positions_refreshed,
             } => {
                 if let Some(connection) = self.connections.get_mut(&id)
+                    && connection.session_id == session_id
                     && revision >= connection.delivered_revision
                 {
                     connection.delivered_revision = revision;
                     connection.delivered_snapshot = Some(snapshot);
                     connection.delivered_battle_revision = battle_revision;
+                    if positions_refreshed {
+                        connection.last_position_refresh = Instant::now();
+                    }
                 }
             }
-            RelayEvent::PlayerReport { id, report } => {
-                self.apply_report(&id, *report);
-                self.dirty = true;
+            RelayEvent::PlayerReport {
+                id,
+                session_id,
+                report,
+                datagram,
+            } => {
+                if self.is_current_session(&id, session_id) {
+                    self.apply_report(&id, *report, datagram);
+                    self.dirty = true;
+                }
             }
-            RelayEvent::Resync { id } => {
-                if let Some(connection) = self.connections.get_mut(&id) {
+            RelayEvent::Resync { id, session_id } => {
+                if let Some(connection) = self.connections.get_mut(&id)
+                    && connection.session_id == session_id
+                {
                     connection.force_full = true;
+                    self.dirty = true;
                 }
-                self.dirty = true;
             }
-            RelayEvent::BattleChunkMeta { id, battle_chunks } => {
-                self.send_battle_chunk_meta(&id, &battle_chunks);
+            RelayEvent::BattleChunkMeta {
+                id,
+                session_id,
+                battle_chunks,
+            } => {
+                if self.is_current_session(&id, session_id) {
+                    self.send_battle_chunk_meta(&id, &battle_chunks);
+                }
             }
             RelayEvent::WebMapCommand { id, command } => {
                 self.apply_web_map_command(&id, command);
             }
-            RelayEvent::TabHistorySubscription { id, enabled } => {
-                if let Some(connection) = self.connections.get_mut(&id) {
+            RelayEvent::TabHistorySubscription {
+                id,
+                session_id,
+                enabled,
+            } => {
+                if let Some(connection) = self.connections.get_mut(&id)
+                    && connection.session_id == session_id
+                {
                     connection.tab_history_subscribed = enabled;
                 }
             }
@@ -988,7 +1042,15 @@ impl Relay {
                     let _ = connection.control.try_send(bytes);
                 }
             }
-            RelayEvent::ReportPolicyUpdate { room, policy } => {
+            RelayEvent::ReportPolicyUpdate {
+                id,
+                session_id,
+                room,
+                policy,
+            } => {
+                if !self.is_current_session(&id, session_id) {
+                    return;
+                }
                 let bytes = encode_payload(
                     WireChannel::Player,
                     wire_envelope::Payload::PlayerReportPolicyUpdate(
@@ -1097,6 +1159,11 @@ impl Relay {
         );
     }
 
+    fn position_refresh_due(&self, connection: &Connection, now: Instant) -> bool {
+        now.duration_since(connection.last_position_refresh)
+            >= Duration::from_secs(self.config.movement_refresh_sec)
+    }
+
     fn digest_due(&self, now: Instant) -> bool {
         self.connections.values().any(|connection| {
             connection.kind == ConnectionKind::Player && connection.next_digest_at <= now
@@ -1121,7 +1188,20 @@ impl Relay {
         }
     }
 
-    fn apply_report(&mut self, id: &str, report: PlayerReportBundle) {
+    fn is_current_session(&self, id: &str, session_id: Uuid) -> bool {
+        self.connections
+            .get(id)
+            .is_some_and(|connection| connection.session_id == session_id)
+    }
+
+    fn apply_report(&mut self, id: &str, mut report: PlayerReportBundle, datagram: bool) {
+        if datagram && report.players_sequence.is_some() {
+            report = PlayerReportBundle {
+                players_sequence: report.players_sequence,
+                players_patch: report.players_patch.take(),
+                ..Default::default()
+            };
+        }
         let now = Instant::now();
         let room = self
             .connections
@@ -1140,27 +1220,83 @@ impl Relay {
         }
 
         if let Some(replace) = report.players_replace {
-            source.players = replace
-                .players
-                .into_iter()
-                .map(|(id, player)| (id, Timed::new(normalize_player(player), now)))
-                .collect();
+            let mut players = HashMap::new();
+            let mut sequences = HashMap::new();
+            for (id, mut player) in replace.players {
+                if let Some(sequence) = report.players_sequence {
+                    let latest = source.player_sequences.get(&id).copied().unwrap_or(0);
+                    if latest > sequence
+                        && let Some(existing) = source.players.get(&id)
+                    {
+                        copy_player_movement(&mut player, &existing.data);
+                    }
+                    sequences.insert(id.clone(), latest.max(sequence));
+                }
+                players.insert(id, Timed::new(normalize_player(player), now));
+            }
+            source.players = players;
+            source.player_sequences = sequences;
         }
         if let Some(patch) = report.players_patch {
-            for upsert in patch.upsert {
-                if let Some(delta) = upsert.data {
-                    let existing = source
-                        .players
-                        .entry(upsert.id)
-                        .or_insert_with(|| Timed::new(PlayerData::default(), now));
-                    clear_player_fields(&mut existing.data, &upsert.clear_fields);
-                    apply_player_delta(&mut existing.data, delta);
-                    existing.data = normalize_player(existing.data.clone());
-                    existing.received_at = now;
+            let ordered_datagram = datagram && report.players_sequence.is_some();
+            for mut upsert in patch.upsert {
+                let Some(mut delta) = upsert.data else {
+                    continue;
+                };
+                if ordered_datagram && !source.players.contains_key(&upsert.id) {
+                    continue;
                 }
+                if let Some(sequence) = report.players_sequence {
+                    let latest = source
+                        .player_sequences
+                        .get(&upsert.id)
+                        .copied()
+                        .unwrap_or(0);
+                    if ordered_datagram {
+                        if sequence <= latest {
+                            continue;
+                        }
+                        delta = player_movement_delta(delta);
+                        if !has_player_movement(&delta) {
+                            continue;
+                        }
+                        upsert.clear_fields.clear();
+                    } else if sequence < latest {
+                        delta.x = None;
+                        delta.y = None;
+                        delta.z = None;
+                        delta.vx = None;
+                        delta.vy = None;
+                        delta.vz = None;
+                        delta.dimension = None;
+                        upsert
+                            .clear_fields
+                            .retain(|field| !is_movement_field(field));
+                    }
+                    if !source.players.contains_key(&upsert.id)
+                        || has_player_movement(&delta)
+                        || upsert
+                            .clear_fields
+                            .iter()
+                            .any(|field| is_movement_field(field))
+                    {
+                        source.player_sequences.insert(upsert.id.clone(), sequence);
+                    }
+                }
+                let existing = source
+                    .players
+                    .entry(upsert.id)
+                    .or_insert_with(|| Timed::new(PlayerData::default(), now));
+                clear_player_fields(&mut existing.data, &upsert.clear_fields);
+                apply_player_delta(&mut existing.data, delta);
+                existing.data = normalize_player(existing.data.clone());
+                existing.received_at = now;
             }
-            for id in patch.delete {
-                source.players.remove(&id);
+            if !ordered_datagram {
+                for id in patch.delete {
+                    source.players.remove(&id);
+                    source.player_sequences.remove(&id);
+                }
             }
         }
         if let Some(replace) = report.entities_replace {
@@ -1290,6 +1426,7 @@ impl Relay {
             let defaults = scopes.is_empty();
             if defaults || scopes.contains("players") {
                 source.players.clear();
+                source.player_sequences.clear();
             }
             if defaults || scopes.contains("entities") {
                 source.entities.clear();
@@ -1876,6 +2013,9 @@ impl Relay {
                 now.duration_since(value.received_at)
                     <= Duration::from_secs(self.config.player_timeout_sec)
             });
+            source
+                .player_sequences
+                .retain(|id, _| source.players.contains_key(id));
             changed |= before != source.players.len();
 
             let before = source.entities.len();
@@ -2030,8 +2170,17 @@ impl Relay {
         rooms.dedup();
 
         for room in rooms {
-            let player_snapshot = Arc::new(self.build_room_snapshot(&room, false, None));
-            let web_snapshot = Arc::new(self.build_room_snapshot(&room, true, None));
+            let server_time = self
+                .rooms
+                .get(&room)
+                .and_then(|frame| frame.web_snapshot.server_time)
+                .map_or_else(unix_seconds, |last| unix_seconds().max(last.next_up()));
+            let mut player_snapshot = self.build_room_snapshot(&room, false, None);
+            player_snapshot.server_time = Some(server_time);
+            let player_snapshot = Arc::new(player_snapshot);
+            let mut web_snapshot = self.build_room_snapshot(&room, true, None);
+            web_snapshot.server_time = Some(server_time);
+            let web_snapshot = Arc::new(web_snapshot);
             let battle_revision = self
                 .battle_caches
                 .get(&room)
@@ -2046,8 +2195,13 @@ impl Relay {
                     connection.room == room && connection.kind != ConnectionKind::ExternalSource
                 })
                 .map(|(id, connection)| {
-                    let position_refresh_due = now.duration_since(connection.last_position_refresh)
-                        >= Duration::from_secs(self.config.movement_refresh_sec);
+                    let positions = if !connection.unreliable_positions {
+                        PlayerPositions::Delta
+                    } else if self.position_refresh_due(connection, now) {
+                        PlayerPositions::Refresh
+                    } else {
+                        PlayerPositions::Datagram
+                    };
                     (
                         id.clone(),
                         connection.kind,
@@ -2057,15 +2211,13 @@ impl Relay {
                         connection.delivered_battle_revision,
                         connection.kind == ConnectionKind::Player
                             && connection.next_digest_at <= now,
-                        // 位置低频保底到期的 tick 不剥离:可靠 patch 携带全量位置,
-                        // datagram 路径整体失效时客户端最多落后一个刷新周期
-                        connection.unreliable_positions && !position_refresh_due,
+                        positions,
                     )
                 })
                 .collect::<Vec<_>>();
             let mut scoped_snapshots: HashMap<Vec<String>, Arc<SnapshotFull>> = HashMap::new();
             type ProjectionKey = (ConnectionKind, Vec<String>, ProtocolEpoch);
-            type PayloadKey = (ProjectionKey, bool, Option<usize>, u64, bool);
+            type PayloadKey = (ProjectionKey, bool, Option<usize>, u64, PlayerPositions);
             type DigestKey = (Vec<String>, bool, bool, bool, bool);
             let mut projected_snapshots: HashMap<ProjectionKey, Arc<SnapshotFull>> = HashMap::new();
             let mut encoded_payloads: HashMap<PayloadKey, Option<Arc<[u8]>>> = HashMap::new();
@@ -2080,10 +2232,13 @@ impl Relay {
                 delivered_snapshot,
                 delivered_battle_revision,
                 digest_due,
-                strip_positions,
+                positions,
             ) in recipients
             {
-                if !state_dirty && kind != ConnectionKind::Player {
+                if !state_dirty
+                    && kind != ConnectionKind::Player
+                    && positions != PlayerPositions::Refresh
+                {
                     continue;
                 }
                 let (base_target, scope_key) = if kind == ConnectionKind::WebMap {
@@ -2098,8 +2253,10 @@ impl Relay {
                         if let Some(snapshot) = scoped_snapshots.get(&scope_key) {
                             (snapshot.clone(), scope_key)
                         } else {
-                            let snapshot =
-                                Arc::new(self.build_room_snapshot(&room, false, Some(&allowed)));
+                            let mut snapshot =
+                                self.build_room_snapshot(&room, false, Some(&allowed));
+                            snapshot.server_time = Some(server_time);
+                            let snapshot = Arc::new(snapshot);
                             scoped_snapshots.insert(scope_key.clone(), snapshot.clone());
                             (snapshot, scope_key)
                         }
@@ -2142,7 +2299,7 @@ impl Relay {
                     force_full,
                     delivered_key,
                     delivered_battle_revision,
-                    strip_positions,
+                    positions,
                 );
                 let bytes = match encoded_payloads.entry(payload_key) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
@@ -2162,7 +2319,7 @@ impl Relay {
                             force_full,
                             delivered_snapshot.as_deref(),
                             delivered_battle_revision,
-                            strip_positions,
+                            positions,
                             &target,
                             self.battle_caches.get(&room),
                         )
@@ -2250,13 +2407,10 @@ impl Relay {
                         digest,
                         snapshot: target,
                         battle_revision,
+                        positions_refreshed: positions == PlayerPositions::Refresh,
                     }));
                     if sent_state {
                         connection.force_full = false;
-                    }
-                    // 本 tick 的可靠 patch/full 携带了完整位置(未剥离),视为一次保底刷新
-                    if sent_state && !strip_positions {
-                        connection.last_position_refresh = now;
                     }
                     if digest_due {
                         connection.next_digest_at =
@@ -3096,6 +3250,13 @@ fn build_patch(old: &SnapshotFull, new: &SnapshotFull) -> Option<Patch> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PlayerPositions {
+    Delta,
+    Datagram,
+    Refresh,
+}
+
 #[cfg(test)]
 fn state_payload_for_profile(
     profile: ProtocolProfile,
@@ -3108,7 +3269,7 @@ fn state_payload_for_profile(
         force_full,
         delivered_snapshot,
         0,
-        false,
+        PlayerPositions::Delta,
         target,
         None,
     )
@@ -3119,7 +3280,7 @@ fn state_payload_for_profile_with_battle(
     force_full: bool,
     delivered_snapshot: Option<&SnapshotFull>,
     delivered_battle_revision: u64,
-    strip_positions: bool,
+    positions: PlayerPositions,
     target: &SnapshotFull,
     battle_cache: Option<&BattleRoomCache>,
 ) -> Option<wire_envelope::Payload> {
@@ -3146,17 +3307,32 @@ fn state_payload_for_profile_with_battle(
         return Some(wire_envelope::Payload::SnapshotFull(full));
     }
 
-    let mut patch = build_patch(delivered_snapshot.expect("checked"), target);
+    let delivered = delivered_snapshot.expect("checked");
+    let mut patch = build_patch(delivered, target);
     if let Some(battle_chunks) = battle_patch.flatten() {
         patch.get_or_insert_with(Patch::default).battle_chunks = Some(battle_chunks);
     }
-    if strip_positions && let Some(patch) = patch.as_mut() {
-        strip_player_positions(patch, delivered_snapshot.expect("checked"));
+    if positions == PlayerPositions::Refresh {
+        let scope = patch
+            .get_or_insert_with(Patch::default)
+            .players
+            .get_or_insert_with(PlayerPatchScope::default);
+        scope.upsert = target
+            .players
+            .iter()
+            .map(|(id, data)| player_upsert(id, data, delivered.players.get(id)))
+            .collect();
+    }
+    if positions == PlayerPositions::Datagram
+        && let Some(patch) = patch.as_mut()
+    {
+        strip_player_positions(patch, delivered);
         if patch_is_empty(patch) {
             return None;
         }
     }
-    let patch = patch?;
+    let mut patch = patch?;
+    patch.server_time = target.server_time;
     Some(wire_envelope::Payload::Patch(adapt_outbound_patch(
         profile, patch,
     )))
@@ -3242,7 +3418,8 @@ fn movement_batch(target: &SnapshotFull) -> MovementBatch {
     ids.sort();
     let mut chunks: Vec<Arc<[u8]>> = Vec::new();
     let mut current: Vec<PlayerUpsert> = Vec::new();
-    let mut current_bytes = 0_usize;
+    let stamp_bytes = if target.server_time.is_some() { 9 } else { 0 };
+    let mut current_bytes = stamp_bytes;
     for id in ids {
         if chunks.len() >= MOVEMENT_MAX_CHUNKS_PER_TICK {
             break;
@@ -3252,19 +3429,26 @@ fn movement_batch(target: &SnapshotFull) -> MovementBatch {
         // +4:envelope 内 repeated 字段的 tag 与 varint 长度前缀的保守余量
         let entry_bytes = upsert.encoded_len() + 4;
         if !current.is_empty() && current_bytes + entry_bytes > MOVEMENT_CHUNK_MAX_BYTES {
-            flush_movement_chunk(&mut current, &mut chunks);
-            current_bytes = 0;
+            flush_movement_chunk(&mut current, &mut chunks, target.server_time);
+            if chunks.len() == MOVEMENT_MAX_CHUNKS_PER_TICK {
+                break;
+            }
+            current_bytes = stamp_bytes;
         }
         current_bytes += entry_bytes;
         current.push(upsert);
     }
-    flush_movement_chunk(&mut current, &mut chunks);
+    flush_movement_chunk(&mut current, &mut chunks, target.server_time);
     MovementBatch {
         chunks: chunks.into(),
     }
 }
 
-fn flush_movement_chunk(current: &mut Vec<PlayerUpsert>, chunks: &mut Vec<Arc<[u8]>>) {
+fn flush_movement_chunk(
+    current: &mut Vec<PlayerUpsert>,
+    chunks: &mut Vec<Arc<[u8]>>,
+    server_time: Option<f64>,
+) {
     if current.is_empty() {
         return;
     }
@@ -3273,6 +3457,7 @@ fn flush_movement_chunk(current: &mut Vec<PlayerUpsert>, chunks: &mut Vec<Arc<[u
             upsert: std::mem::take(current),
             delete: Vec::new(),
         }),
+        server_time,
         ..Default::default()
     };
     chunks.push(encode_payload(
@@ -3527,6 +3712,43 @@ fn waypoint_delta(value: &WaypointData) -> WaypointDelta {
         source_type: value.source_type.clone(),
         deletable_by: value.deletable_by.clone(),
     }
+}
+
+fn is_movement_field(field: &str) -> bool {
+    matches!(field, "x" | "y" | "z" | "vx" | "vy" | "vz" | "dimension")
+}
+
+fn has_player_movement(delta: &PlayerDelta) -> bool {
+    delta.x.is_some()
+        || delta.y.is_some()
+        || delta.z.is_some()
+        || delta.vx.is_some()
+        || delta.vy.is_some()
+        || delta.vz.is_some()
+        || delta.dimension.is_some()
+}
+
+fn player_movement_delta(delta: PlayerDelta) -> PlayerDelta {
+    PlayerDelta {
+        x: delta.x,
+        y: delta.y,
+        z: delta.z,
+        vx: delta.vx,
+        vy: delta.vy,
+        vz: delta.vz,
+        dimension: delta.dimension,
+        ..Default::default()
+    }
+}
+
+fn copy_player_movement(player: &mut PlayerData, existing: &PlayerData) {
+    player.x = existing.x;
+    player.y = existing.y;
+    player.z = existing.z;
+    player.vx = existing.vx;
+    player.vy = existing.vy;
+    player.vz = existing.vz;
+    player.dimension.clone_from(&existing.dimension);
 }
 
 fn apply_player_delta(value: &mut PlayerData, delta: PlayerDelta) {
@@ -4608,6 +4830,7 @@ mod tests {
         relay.connections.insert(
             id.to_owned(),
             Connection {
+                session_id: Uuid::nil(),
                 room: "room".to_owned(),
                 protocol: protocol_profile("0.7.0"),
                 kind,
@@ -4628,6 +4851,136 @@ mod tests {
                 last_position_refresh: Instant::now(),
                 tab_history_subscribed: false,
             },
+        );
+    }
+
+    #[test]
+    fn ordered_uplink_preserves_position_and_reliable_roster() {
+        let config = Arc::new(RuntimeConfig::load());
+        let mut relay = Relay::new(config, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        add_test_connection(&mut relay, "source", ConnectionKind::Player);
+        let report = |sequence, x, player_name: &str| PlayerReportBundle {
+            players_sequence: Some(sequence),
+            players_patch: Some(PlayerPatchScope {
+                upsert: vec![PlayerUpsert {
+                    id: "player".to_owned(),
+                    data: Some(PlayerDelta {
+                        x: Some(x),
+                        player_name: Some(player_name.to_owned()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        relay.apply_report("source", report(20, 20.0, "datagram"), true);
+        assert!(relay.sources["source"].players.is_empty());
+        relay.apply_report("source", report(1, 1.0, "original"), false);
+        relay.apply_report("source", report(20, 20.0, "datagram"), true);
+        relay.apply_report("source", report(10, 10.0, "older"), true);
+        relay.apply_report("source", report(20, 99.0, "duplicate"), true);
+        relay.apply_report("source", report(15, 15.0, "renamed"), false);
+        let player = &relay.sources["source"].players["player"].data;
+        assert_eq!(player.x, 20.0);
+        assert_eq!(player.player_name.as_deref(), Some("renamed"));
+
+        relay.apply_report("source", report(40, 40.0, "future"), true);
+        relay.apply_report(
+            "source",
+            PlayerReportBundle {
+                players_sequence: Some(25),
+                source_state_clear: Some(Default::default()),
+                ..Default::default()
+            },
+            false,
+        );
+        relay.apply_report("source", report(21, 21.0, "late"), true);
+        assert!(relay.sources["source"].players.is_empty());
+        relay.apply_report("source", report(30, 30.0, "readded"), false);
+        relay.apply_report("source", report(21, 21.0, "late"), true);
+        let player = &relay.sources["source"].players["player"].data;
+        assert_eq!(player.x, 30.0);
+        relay.apply_report("source", report(40, 40.0, "future"), true);
+        assert_eq!(relay.sources["source"].players["player"].data.x, 40.0);
+
+        let mut legacy = report(0, 50.0, "legacy");
+        legacy.players_sequence = None;
+        relay.apply_report("source", legacy, true);
+        assert_eq!(relay.sources["source"].players["player"].data.x, 50.0);
+    }
+
+    #[test]
+    fn replaced_connection_ignores_stale_report_delivery_and_disconnect() {
+        let config = Arc::new(RuntimeConfig::load());
+        let mut relay = Relay::new(config, Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let id = "source";
+        add_test_connection(&mut relay, id, ConnectionKind::Player);
+        let (control, _control_rx) = mpsc::channel(1);
+        let (state, _state_rx) = watch::channel(None);
+        let session_id = Uuid::new_v4();
+        relay.handle_event(RelayEvent::Register(RegisterConnection {
+            id: id.to_owned(),
+            session_id,
+            room: "room".to_owned(),
+            protocol: protocol_profile("0.9.0"),
+            kind: ConnectionKind::Player,
+            display_name: None,
+            position_resolution: None,
+            program_version: "test".to_owned(),
+            remote_addr: "127.0.0.1".to_owned(),
+            control,
+            state,
+            movement: watch::channel(None).0,
+            unreliable_positions: true,
+        }));
+        relay.handle_event(RelayEvent::PlayerReport {
+            id: id.to_owned(),
+            session_id: Uuid::nil(),
+            report: Box::new(PlayerReportBundle::default()),
+            datagram: false,
+        });
+        relay.handle_event(RelayEvent::Delivered {
+            id: id.to_owned(),
+            session_id: Uuid::nil(),
+            revision: 100,
+            snapshot: Arc::new(SnapshotFull::default()),
+            battle_revision: 100,
+            positions_refreshed: true,
+        });
+        relay.handle_event(RelayEvent::Disconnect {
+            id: id.to_owned(),
+            session_id: Uuid::nil(),
+        });
+        assert_eq!(relay.connections[id].session_id, session_id);
+        assert_eq!(relay.connections[id].delivered_revision, 0);
+        assert!(!relay.sources.contains_key(id));
+    }
+
+    #[test]
+    fn reliable_position_refresh_resends_unchanged_players() {
+        let mut snapshot = SnapshotFull {
+            server_time: Some(123.0),
+            ..Default::default()
+        };
+        add_player(&mut snapshot.players, "id", "name", 32.0, 20.0);
+        let Some(wire_envelope::Payload::Patch(patch)) = state_payload_for_profile_with_battle(
+            protocol_profile("0.9.0"),
+            false,
+            Some(&snapshot),
+            0,
+            PlayerPositions::Refresh,
+            &snapshot,
+            None,
+        ) else {
+            panic!("expected reliable position refresh");
+        };
+        assert_eq!(patch.server_time, snapshot.server_time);
+        assert_eq!(
+            patch.players.unwrap().upsert[0].data.as_ref().unwrap().x,
+            Some(32.0)
         );
     }
 
@@ -4695,9 +5048,11 @@ mod tests {
 
         relay.handle_event(RelayEvent::Delivered {
             id: "player".to_owned(),
+            session_id: Uuid::nil(),
             revision: 2,
             snapshot: written.clone(),
             battle_revision: 7,
+            positions_refreshed: false,
         });
 
         let connection = relay.connections.get("player").expect("connection");
@@ -4710,12 +5065,14 @@ mod tests {
 
         relay.handle_event(RelayEvent::Delivered {
             id: "player".to_owned(),
+            session_id: Uuid::nil(),
             revision: 1,
             snapshot: Arc::new(SnapshotFull {
                 server_time: Some(1.0),
                 ..Default::default()
             }),
             battle_revision: 3,
+            positions_refreshed: false,
         });
         let connection = relay.connections.get("player").expect("connection");
         assert_eq!(connection.delivered_revision, 2);
@@ -4956,7 +5313,7 @@ mod tests {
             false,
             Some(&delivered),
             0,
-            false,
+            PlayerPositions::Delta,
             &target,
             Some(&cache),
         )
@@ -4972,7 +5329,7 @@ mod tests {
                 false,
                 Some(&delivered),
                 cache.revision,
-                false,
+                PlayerPositions::Delta,
                 &target,
                 Some(&cache),
             )
@@ -4986,7 +5343,7 @@ mod tests {
                 false,
                 Some(&delivered),
                 0,
-                false,
+                PlayerPositions::Delta,
                 &target,
                 Some(&cache),
             ),
@@ -5003,7 +5360,7 @@ mod tests {
                 false,
                 Some(&delivered),
                 delivered_revision,
-                false,
+                PlayerPositions::Delta,
                 &target,
                 Some(&cache),
             )
@@ -5049,7 +5406,7 @@ mod tests {
             false,
             Some(&delivered),
             cache.revision,
-            false,
+            PlayerPositions::Delta,
             &target,
             Some(&cache),
         );
@@ -5066,7 +5423,7 @@ mod tests {
                 false,
                 Some(&delivered),
                 cache.revision,
-                false,
+                PlayerPositions::Delta,
                 &target,
                 Some(&cache),
             )
@@ -5138,6 +5495,7 @@ mod tests {
                 players_replace: Some(Default::default()),
                 ..Default::default()
             },
+            false,
         );
 
         let report = relay.sources.get("source").expect("source");
@@ -5167,6 +5525,7 @@ mod tests {
                 source_state_clear: Some(Default::default()),
                 ..Default::default()
             },
+            false,
         );
         let cleared = relay.sources.get("source").expect("source");
         assert!(cleared.tab_players.is_empty());
@@ -5179,6 +5538,7 @@ mod tests {
                 tab_players_replace: Some(Default::default()),
                 ..Default::default()
             },
+            false,
         );
         let empty_report = relay.sources.get("source").expect("source");
         assert!(empty_report.tab_players.is_empty());
@@ -5218,6 +5578,7 @@ mod tests {
         );
         relay.handle_event(RelayEvent::Disconnect {
             id: "connected".to_owned(),
+            session_id: Uuid::nil(),
         });
         assert!(!relay.sources.contains_key("connected"));
     }
@@ -5562,7 +5923,10 @@ mod tests {
     /// movement 批:绝对值 upsert、条目对齐切块、不超过单 tick 块数上限。
     #[test]
     fn movement_batch_packs_entry_aligned_chunks_within_budget() {
-        let mut target = SnapshotFull::default();
+        let mut target = SnapshotFull {
+            server_time: Some(100.0),
+            ..Default::default()
+        };
         for index in 0..36 {
             let name = format!("{:0>180}", index); // 拉大单条编码体积,强制多块
             add_player(
@@ -5586,6 +5950,7 @@ mod tests {
             let wire_envelope::Payload::Patch(patch) = envelope.payload.expect("payload") else {
                 panic!("movement chunk carries a patch");
             };
+            assert_eq!(patch.server_time, target.server_time);
             let scope = patch.players.expect("players scope");
             assert!(scope.delete.is_empty());
             for upsert in scope.upsert {

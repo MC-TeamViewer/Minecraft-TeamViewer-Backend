@@ -8,6 +8,7 @@ use std::{
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 const WINDOW_SECONDS: i64 = 10;
 
@@ -47,6 +48,7 @@ struct PacketTotals {
 
 #[derive(Clone)]
 struct ConnectionInfo {
+    session_id: Uuid,
     channel: TrafficChannel,
     by_type: HashMap<String, PacketTotals>,
 }
@@ -145,7 +147,7 @@ impl Metrics {
         }
     }
 
-    pub fn register(&self, id: &str, channel: TrafficChannel) {
+    pub fn register(&self, id: &str, session_id: Uuid, channel: TrafficChannel) {
         self.state
             .lock()
             .expect("metrics lock poisoned")
@@ -153,18 +155,22 @@ impl Metrics {
             .insert(
                 id.to_owned(),
                 ConnectionInfo {
+                    session_id,
                     channel,
                     by_type: HashMap::new(),
                 },
             );
     }
 
-    pub fn unregister(&self, id: &str) {
-        self.state
-            .lock()
-            .expect("metrics lock poisoned")
+    pub fn unregister(&self, id: &str, session_id: Uuid) {
+        let mut state = self.state.lock().expect("metrics lock poisoned");
+        if state
             .connections
-            .remove(id);
+            .get(id)
+            .is_some_and(|connection| connection.session_id == session_id)
+        {
+            state.connections.remove(id);
+        }
     }
 
     pub fn record(
@@ -243,7 +249,13 @@ impl Metrics {
         }
     }
 
-    pub fn record_protobuf(&self, connection_id: &str, message_type: &str, bytes: usize) {
+    pub fn record_protobuf(
+        &self,
+        connection_id: &str,
+        session_id: Uuid,
+        message_type: &str,
+        bytes: usize,
+    ) {
         if bytes == 0 || message_type.is_empty() {
             return;
         }
@@ -251,7 +263,9 @@ impl Metrics {
         let mut state = self.state.lock().expect("metrics lock poisoned");
         let session = state.by_type.entry(message_type.to_owned()).or_default();
         add_packet(session, bytes, now);
-        if let Some(connection) = state.connections.get_mut(connection_id) {
+        if let Some(connection) = state.connections.get_mut(connection_id)
+            && connection.session_id == session_id
+        {
             add_packet(
                 connection
                     .by_type

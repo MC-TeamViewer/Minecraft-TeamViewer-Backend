@@ -686,7 +686,7 @@ pub(crate) async fn serve_web_map_session(
         ConnectionKind::ExternalSource => ClientRole::ExternalSource,
         _ => ClientRole::Player,
     };
-    state.metrics.register(&id, traffic_channel);
+    let session_id = Uuid::new_v4();
     let ack = HandshakeAck {
         ready: true,
         network_protocol_version: CURRENT_PROTOCOL_VERSION.to_string(),
@@ -755,7 +755,6 @@ pub(crate) async fn serve_web_map_session(
     .is_err()
     {
         warn!(%remote_addr, "handshake ack enqueue failed/timed out; dropping door session");
-        state.metrics.unregister(&id);
         return;
     }
     state.metrics.record(
@@ -764,14 +763,13 @@ pub(crate) async fn serve_web_map_session(
         Direction::Egress,
         ack_len,
     );
-    state.metrics.record_protobuf(&id, "handshake_ack", ack_len);
-
     let (control_tx, control_rx) = mpsc::channel(CONTROL_CAPACITY);
     let (state_tx, state_rx) = watch::channel(None::<StateFrame>);
     if state
         .relay
         .send(RelayEvent::Register(RegisterConnection {
             id: id.clone(),
+            session_id,
             room: room.clone(),
             protocol: profile,
             kind,
@@ -787,9 +785,12 @@ pub(crate) async fn serve_web_map_session(
         .await
         .is_err()
     {
-        state.metrics.unregister(&id);
         return;
     }
+    state.metrics.register(&id, session_id, traffic_channel);
+    state
+        .metrics
+        .record_protobuf(&id, session_id, "handshake_ack", ack_len);
     drop(maintenance_guard);
     record_connection_started(&state.db, &id, &room, kind, &remote_addr).await;
     info!(connection_id = %id, %room, ?kind, protocol = %profile.peer_current(), %remote_addr, "door session connected");
@@ -802,6 +803,7 @@ pub(crate) async fn serve_web_map_session(
         state_rx,
         WriterContext {
             id: id.clone(),
+            session_id,
             events: writer_events,
             metrics: state.metrics.clone(),
             traffic_channel,
@@ -813,6 +815,7 @@ pub(crate) async fn serve_web_map_session(
         socket,
         ReaderContext {
             id: reader_id,
+            session_id,
             room: room.clone(),
             control: control_tx,
             events: event_tx.clone(),
@@ -847,7 +850,9 @@ pub(crate) async fn serve_web_map_session(
                     if events
                         .send(RelayEvent::PlayerReport {
                             id: id.clone(),
+                            session_id,
                             report: Box::new(report),
+                            datagram: true,
                         })
                         .await
                         .is_err()
@@ -864,8 +869,14 @@ pub(crate) async fn serve_web_map_session(
     };
 
     let end_reason = tokio::select! {
-        _ = &mut writer => "writer_ended",
-        _ = &mut reader => "reader_ended",
+        _ = &mut writer => {
+            reader.abort();
+            "writer_ended"
+        },
+        _ = &mut reader => {
+            writer.abort();
+            "reader_ended"
+        },
         _ = async {
             match datagram_task.as_mut() {
                 Some(task) => {
@@ -874,19 +885,22 @@ pub(crate) async fn serve_web_map_session(
                 None => futures_util::future::pending::<()>().await,
             }
         } => {
-            if let Some(task) = datagram_task.take() {
-                task.abort();
-            }
             reader.abort();
             writer.abort();
             "datagram_consumer_ended"
         }
     };
+    if let Some(task) = datagram_task {
+        task.abort();
+    }
     let _ = event_tx
-        .send(RelayEvent::Disconnect { id: id.clone() })
+        .send(RelayEvent::Disconnect {
+            id: id.clone(),
+            session_id,
+        })
         .await;
     record_connection_ended(&state.db, &id, &room, kind, &remote_addr).await;
-    state.metrics.unregister(&id);
+    state.metrics.unregister(&id, session_id);
     info!(connection_id = %id, reason = end_reason, "door session disconnected");
 }
 
@@ -926,6 +940,7 @@ enum WriterAction {
 
 struct WriterContext {
     id: String,
+    session_id: Uuid,
     events: mpsc::Sender<RelayEvent>,
     metrics: Arc<Metrics>,
     traffic_channel: TrafficChannel,
@@ -988,21 +1003,28 @@ async fn door_writer_loop<Si>(
                 Direction::Egress,
                 byte_count,
             );
-            context
-                .metrics
-                .record_protobuf(&context.id, message_type, byte_count);
+            context.metrics.record_protobuf(
+                &context.id,
+                context.session_id,
+                message_type,
+                byte_count,
+            );
         }
         if failed {
             break;
         }
-        if let Some(frame) = state_frame {
+        if let Some(frame) = state_frame
+            && frame.bytes.is_some()
+        {
             let _ = context
                 .events
                 .send(RelayEvent::Delivered {
                     id: context.id.clone(),
+                    session_id: context.session_id,
                     revision: frame.revision,
                     snapshot: frame.snapshot,
                     battle_revision: frame.battle_revision,
+                    positions_refreshed: frame.positions_refreshed,
                 })
                 .await;
         }
@@ -1011,49 +1033,25 @@ async fn door_writer_loop<Si>(
 
 /// 三门共享的会话入站循环(桥接模式):入站一帧 = 裸 envelope(恒 plain),
 /// 门原生分帧已由门桥消化;载荷分发统一委托 handle_envelope。
-async fn door_reader_loop(first_frame: Bytes, mut stream: WebMapFrameStream, context: ReaderContext) {
-    let ReaderContext {
-        id,
-        room,
-        control,
-        events,
-        channel,
-        kind,
-        tab_history,
-        relationships,
-        metrics,
-        traffic_channel,
-        profile,
-        complete_online_roster,
-    } = context;
+async fn door_reader_loop(
+    first_frame: Bytes,
+    mut stream: WebMapFrameStream,
+    mut context: ReaderContext,
+) {
     let first = futures_util::stream::iter(vec![Ok(first_frame)]);
     let mut frames = Box::pin(first.chain(&mut stream));
     while let Some(item) = frames.next().await {
         let Ok(frame) = item else { break };
-        metrics.record(
+        context.metrics.record(
             Layer::Application,
-            traffic_channel,
+            context.traffic_channel,
             Direction::Ingress,
             frame.len(),
         );
         let Ok(envelope) = WireEnvelope::decode(frame.clone()) else {
             continue;
         };
-        let mut ctx = ReaderContext {
-            id: id.clone(),
-            room: room.clone(),
-            control: control.clone(),
-            events: events.clone(),
-            channel,
-            kind,
-            tab_history: tab_history.clone(),
-            relationships: relationships.clone(),
-            metrics: metrics.clone(),
-            traffic_channel,
-            profile,
-            complete_online_roster,
-        };
-        if !handle_envelope(envelope, &mut ctx).await {
+        if !handle_envelope(envelope, &mut context).await {
             break;
         }
     }
@@ -1065,6 +1063,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
     // 返回 false = 会话应当终止(对端通道已死)。
     let ReaderContext {
         id,
+        session_id,
         room,
         control,
         events,
@@ -1077,6 +1076,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
         ..
     } = context;
     let id = id.clone();
+    let session_id = *session_id;
     let room = room.clone();
     match envelope.payload {
         Some(wire_envelope::Payload::PlayerReportBundle(mut report))
@@ -1091,6 +1091,8 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
                     == crate::proto::teamviewer::v1::ExternalSourceHealth::Healthy as i32;
                 let _ = events
                     .send(RelayEvent::ReportPolicyUpdate {
+                        id: id.clone(),
+                        session_id,
                         room: room.clone(),
                         policy: report_policy(healthy),
                     })
@@ -1126,7 +1128,9 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
             if events
                 .send(RelayEvent::PlayerReport {
                     id: id.clone(),
+                    session_id,
                     report: Box::new(report),
+                    datagram: false,
                 })
                 .await
                 .is_err()
@@ -1141,7 +1145,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
             true
         }
         Some(wire_envelope::Payload::ResyncRequest(_)) => events
-            .send(RelayEvent::Resync { id })
+            .send(RelayEvent::Resync { id, session_id })
             .await
             .is_ok(),
         Some(wire_envelope::Payload::WebMapCommand(command))
@@ -1155,6 +1159,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
         Some(wire_envelope::Payload::BattleChunkMetaRequest(request)) => events
             .send(RelayEvent::BattleChunkMeta {
                 id,
+                session_id,
                 battle_chunks: request.battle_chunks.into_iter().take(256).collect(),
             })
             .await
@@ -1166,6 +1171,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
             let _ = events
                 .send(RelayEvent::TabHistorySubscription {
                     id,
+                    session_id,
                     enabled: request.enabled,
                 })
                 .await;
@@ -1402,6 +1408,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
 }
 struct ReaderContext {
     id: String,
+    session_id: Uuid,
     room: String,
     control: mpsc::Sender<Arc<[u8]>>,
     events: mpsc::Sender<RelayEvent>,
@@ -1979,6 +1986,7 @@ mod tests {
             digest: Some(Arc::from(&b"digest-1"[..])),
             snapshot: first_snapshot.clone(),
             battle_revision: 1,
+            positions_refreshed: false,
         }));
 
         let writer = tokio::spawn(door_writer_loop(
@@ -1987,6 +1995,7 @@ mod tests {
             state_rx,
             WriterContext {
                 id: "test".to_owned(),
+                session_id: Uuid::nil(),
                 events: events_tx,
                 metrics: Arc::new(Metrics::default()),
                 traffic_channel: TrafficChannel::Player,
@@ -2015,6 +2024,7 @@ mod tests {
                 ..Default::default()
             }),
             battle_revision: 2,
+            positions_refreshed: false,
         }));
         assert_eq!(payloads_rx.recv().await.as_deref(), Some(&b"state-2"[..]));
         assert_eq!(payloads_rx.recv().await.as_deref(), Some(&b"digest-2"[..]));
