@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use prost::Message as _;
 use quinn::crypto::rustls::QuicClientConfig;
-use quinn::rustls as rustls;
+use quinn::rustls;
 use quinn::rustls::{
+    DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime},
-    DigitallySignedStruct, SignatureScheme,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -143,7 +143,10 @@ async fn run(server: &str, room: &str) -> Anyhow {
                         if datagram.starts_with(HEARTBEAT_MAGIC) && datagram.len() >= 13 {
                             stats.received += 1;
                             let seq = u32::from_be_bytes([
-                                datagram[9], datagram[10], datagram[11], datagram[12],
+                                datagram[9],
+                                datagram[10],
+                                datagram[11],
+                                datagram[12],
                             ]);
                             stats.max_seq = stats.max_seq.max(seq);
                         } else {
@@ -195,7 +198,10 @@ async fn run(server: &str, room: &str) -> Anyhow {
     let mut bulk_stream = match pending_bulk {
         Some((id, stream)) => {
             if id != announce.transfer_id {
-                bail!("缓存的 bulk 流自标识不匹配:{id} != {}", announce.transfer_id);
+                bail!(
+                    "缓存的 bulk 流自标识不匹配:{id} != {}",
+                    announce.transfer_id
+                );
             }
             stream
         }
@@ -203,7 +209,10 @@ async fn run(server: &str, room: &str) -> Anyhow {
             let mut stream = connection.accept_uni().await?;
             let stream_id = read_stream_id(&mut stream).await?;
             if stream_id != announce.transfer_id {
-                bail!("bulk 流自标识不匹配:{stream_id} != {}", announce.transfer_id);
+                bail!(
+                    "bulk 流自标识不匹配:{stream_id} != {}",
+                    announce.transfer_id
+                );
             }
             stream
         }
@@ -246,7 +255,11 @@ async fn run(server: &str, room: &str) -> Anyhow {
     };
     // 服务端心跳按 100ms 周期编号,送达率按已发出的最大序号计
     // (周期抖动会让"时长/周期"高估发送量);max_seq 空洞即真实丢失
-    let expected = if hb_max_seq == u32::MAX { 0 } else { hb_max_seq as u64 + 1 };
+    let expected = if hb_max_seq == u32::MAX {
+        0
+    } else {
+        hb_max_seq as u64 + 1
+    };
     let samples = rtt_log.lock().expect("rtt log").clone();
 
     let window = PhaseWindow {
@@ -266,9 +279,17 @@ async fn run(server: &str, room: &str) -> Anyhow {
     };
     let hb_lost_by_gap = (hb_max_seq as u64 + 1).saturating_sub(hb_received);
     let integrity_ok = true; // 图案逐字节核对通过才会走到这里
-    let ratio = if baseline_p95 > 0.0 { during_p95 / baseline_p95 } else { 1.0 };
+    let ratio = if baseline_p95 > 0.0 {
+        during_p95 / baseline_p95
+    } else {
+        1.0
+    };
     let tolerance = dgram_loss_tolerance();
-    let lost_ratio = if expected > 0 { hb_lost_by_gap as f64 / expected as f64 } else { 0.0 };
+    let lost_ratio = if expected > 0 {
+        hb_lost_by_gap as f64 / expected as f64
+    } else {
+        0.0
+    };
     let verdict_ok = integrity_ok && lost_ratio <= tolerance;
     let verdict = BurstVerdict {
         door: "quic".into(),

@@ -27,8 +27,7 @@ use crate::{
     bulk,
     cert::CertRuntime,
     config::WebTransportConfig,
-    door_control,
-    frame,
+    door_control, frame,
     proto::teamviewer::door::v1::door_control_frame::Payload as DoorControlPayload,
     relay::{MOVEMENT_CHUNK_MAX_BYTES, MovementBatch},
     web,
@@ -130,9 +129,7 @@ async fn accept_connection(
 /// 400ms RTT 实测坍缩到 ~9KiB/s),BBR 则贴近瓶颈速率。其余参数全默认。
 pub(crate) fn bbr_transport_config() -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
-    transport.congestion_controller_factory(Arc::new(
-        quinn::congestion::BbrConfig::default(),
-    ));
+    transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
     transport
 }
 
@@ -154,7 +151,8 @@ fn stream_bridge(
     let (outgoing_tx, mut outgoing_rx) = mpsc::channel::<Bytes>(256);
     let (movement_tx, mut movement_rx) = watch::channel(None::<Arc<MovementBatch>>);
     // 上行位置 datagram 通道(alpha.5):桥内解析,只转发合法形状
-    let (uplink_tx, uplink_rx) = mpsc::channel::<crate::proto::teamviewer::v1::PlayerReportBundle>(32);
+    let (uplink_tx, uplink_rx) =
+        mpsc::channel::<crate::proto::teamviewer::v1::PlayerReportBundle>(32);
     // bulk 触发通道(容量 1 = 每会话同时只允许一个在途 bulk,满即拒)
     let (bulk_tx, mut bulk_rx) = mpsc::channel::<bulk::BulkRequest>(1);
     // bulk 流必须在 door-control 下行流之后开启(流识别按开启序),
@@ -179,8 +177,7 @@ fn stream_bridge(
     // bulk 任务的门控帧通道克隆(必须在 movement 任务 spawn 前建,它会把
     // door_frame_tx move 走)
     let bulk_door_tx = door_frame_tx.clone();
-    let mut dict_encoder =
-        door_control::DatagramDictEncoder::for_suite(suite, compression_level);
+    let mut dict_encoder = door_control::DatagramDictEncoder::for_suite(suite, compression_level);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -251,8 +248,8 @@ fn stream_bridge(
         let drain_connection = connection.clone();
         tokio::spawn(async move {
             while let Ok(datagram) = drain_connection.read_datagram().await {
+                use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                 use prost::Message as _;
-use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                 let Ok(envelope) = WireEnvelope::decode(datagram.as_ref()) else {
                     continue;
                 };
@@ -364,7 +361,9 @@ use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                         break;
                     }
                     // 在途字节钉底节流:RTT 来自运行时观测,无带宽假设
-                    pacer.wait(chunk.len(), bulk_connection.stats().path.rtt).await;
+                    pacer
+                        .wait(chunk.len(), bulk_connection.stats().path.rtt)
+                        .await;
                     if stream.write_all(chunk).await.is_err() {
                         failed = true;
                         break;
@@ -431,7 +430,10 @@ use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                 debug!("QUIC door-control stream unavailable");
                 return;
             };
-            if frame::write_frame(&mut door_stream, &first_frame).await.is_err() {
+            if frame::write_frame(&mut door_stream, &first_frame)
+                .await
+                .is_err()
+            {
                 debug!("QUIC door-control first frame write failed");
                 return;
             }
@@ -534,7 +536,10 @@ fn door_violation(connection: &Connection, reason: &str) {
 
 /// bulk 期间的门控心跳:每 `bulk::HEARTBEAT_INTERVAL` 发一枚固定魔数
 /// datagram,供接收端统计饱和期送达率。`stop` 置位或连接死亡即退出。
-fn spawn_bulk_heartbeat(connection: &Connection, stop: Arc<AtomicBool>) -> tokio::task::JoinHandle<()> {
+fn spawn_bulk_heartbeat(
+    connection: &Connection,
+    stop: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
     let connection = connection.clone();
     tokio::spawn(async move {
         let mut seq: u32 = 0;
@@ -717,7 +722,11 @@ mod tests {
         let server_conn = server_rx.recv().await.expect("server accepted");
 
         // bridge 建立(镜像 accept_connection 装配,movement 关闭)
-        let session = stream_bridge(server_conn, crate::compress::Suite::Plain, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL);
+        let session = stream_bridge(
+            server_conn,
+            crate::compress::Suite::Plain,
+            crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+        );
         let mut incoming_rx = session.incoming;
         let mut outgoing_tx = session.outgoing;
 
@@ -777,7 +786,11 @@ mod tests {
         );
         let server_conn = server_rx.recv().await.expect("server accepted");
 
-        let session = stream_bridge(server_conn, crate::compress::Suite::Zstd, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL);
+        let session = stream_bridge(
+            server_conn,
+            crate::compress::Suite::Zstd,
+            crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+        );
         let mut incoming_rx = session.incoming;
         let mut outgoing_tx = session.outgoing;
 
@@ -842,7 +855,11 @@ mod tests {
         let connection = connect(addr, leaf, &[ALPN_PLAIN.as_bytes()]).await;
         let server_conn = server_rx.recv().await.expect("server accepted");
 
-        let session = stream_bridge(server_conn, crate::compress::Suite::Plain, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL);
+        let session = stream_bridge(
+            server_conn,
+            crate::compress::Suite::Plain,
+            crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+        );
         let movement_tx = session.movement_tx;
 
         let chunk_a: Arc<[u8]> = Bytes::from_static(b"abc").to_vec().into();

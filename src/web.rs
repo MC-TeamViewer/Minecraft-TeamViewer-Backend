@@ -49,8 +49,8 @@ use crate::{
     proxy_ip::effective_remote_addr,
     relationship_store::RelationshipStore,
     relay::{
-        CONTROL_CAPACITY, ConnectionKind, RegisterConnection, RelayEvent,
-        RelayHandle, StateFrame, encode_payload,
+        CONTROL_CAPACITY, ConnectionKind, RegisterConnection, RelayEvent, RelayHandle, StateFrame,
+        encode_payload,
     },
     tab_history::{
         DEFAULT_CHUNK_ENTRIES, MAX_CHUNK_BYTES, MAX_CHUNK_ENTRIES, MAX_LOOKUP_SELECTORS,
@@ -374,8 +374,7 @@ async fn ws_socket_bridge(
     // 下行 zstd 压缩器:消息级 flush 块,跨消息共享压缩上下文。zstd 套语义
     // 为单向:仅下行(服务端→客户端)压缩,上行恒为 plain 消息。
     let encoder = match suite.filter(|suite| suite.stream_zstd()) {
-        Some(_) => match crate::compress::StreamEncoder::new(state.config.zstd_compression_level)
-        {
+        Some(_) => match crate::compress::StreamEncoder::new(state.config.zstd_compression_level) {
             Ok(encoder) => Some(encoder),
             Err(error) => {
                 warn!(%error, "zstd encoder unavailable, closing connection");
@@ -517,7 +516,11 @@ pub(crate) async fn serve_web_map_session(
         outgoing: mut writer_sink,
         movement_tx,
         incoming_datagrams,
-        capabilities: crate::door::DoorCapabilities { datagram: datagram_capable, .. },
+        capabilities:
+            crate::door::DoorCapabilities {
+                datagram: datagram_capable,
+                ..
+            },
         ..
     } = session;
     let first = match tokio::time::timeout(Duration::from_secs(10), socket.next()).await {
@@ -833,8 +836,7 @@ pub(crate) async fn serve_web_map_session(
     // 上行位置 datagram 消费(alpha.5):Player 通道且握手声明启用时,
     // datagram 里的 players_patch 与可靠流上报汇入同一 relay 入口;
     // 未启用/非 Player 通道则排空(保持 datagram 管道畅通,内容丢弃)
-    let mut datagram_task = match (channel, &unreliable_channels_accepted, incoming_datagrams)
-    {
+    let mut datagram_task = match (channel, &unreliable_channels_accepted, incoming_datagrams) {
         (WireChannel::Player, accepted, Some(rx))
             if accepted.contains(&UnreliableChannel::Movement) =>
         {
@@ -862,9 +864,9 @@ pub(crate) async fn serve_web_map_session(
                 }
             }))
         }
-        (_, _, Some(mut rx)) => Some(tokio::spawn(async move {
-            while rx.recv().await.is_some() {}
-        })),
+        (_, _, Some(mut rx)) => Some(tokio::spawn(
+            async move { while rx.recv().await.is_some() {} },
+        )),
         (_, _, None) => None,
     };
 
@@ -990,8 +992,12 @@ async fn door_writer_loop<Si>(
             .await;
             if !matches!(sent, Ok(Ok(()))) {
                 match sent {
-                    Err(_) => warn!(id = %context.id, bytes = byte_count, "door writer send timeout (sink blocked 2s)"),
-                    Ok(Err(error)) => warn!(id = %context.id, %error, bytes = byte_count, "door writer send failed"),
+                    Err(_) => {
+                        warn!(id = %context.id, bytes = byte_count, "door writer send timeout (sink blocked 2s)")
+                    }
+                    Ok(Err(error)) => {
+                        warn!(id = %context.id, %error, bytes = byte_count, "door writer send failed")
+                    }
                     Ok(Ok(())) => unreachable!(),
                 }
                 failed = true;
@@ -1112,19 +1118,19 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
                     })
                 })
                 .unwrap_or_default();
-            let changed_history_head =
-                if !profile.supports_tab_history() || tab_players.is_empty() {
-                    None
-                } else if matches!(
-                    tab_history
-                        .upsert_players(&room, &tab_players, unix_millis())
-                        .await,
-                    Ok(true)
-                ) {
-                    tab_history.head(&room).await.ok()
-                } else {
-                    None
-                };
+            let changed_history_head = if !profile.supports_tab_history() || tab_players.is_empty()
+            {
+                None
+            } else if matches!(
+                tab_history
+                    .upsert_players(&room, &tab_players, unix_millis())
+                    .await,
+                Ok(true)
+            ) {
+                tab_history.head(&room).await.ok()
+            } else {
+                None
+            };
             if events
                 .send(RelayEvent::PlayerReport {
                     id: id.clone(),
@@ -1148,9 +1154,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
             .send(RelayEvent::Resync { id, session_id })
             .await
             .is_ok(),
-        Some(wire_envelope::Payload::WebMapCommand(command))
-            if *channel == WireChannel::WebMap =>
-        {
+        Some(wire_envelope::Payload::WebMapCommand(command)) if *channel == WireChannel::WebMap => {
             events
                 .send(RelayEvent::WebMapCommand { id, command })
                 .await
@@ -1180,9 +1184,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
             {
                 let bytes = encode_payload(
                     *channel,
-                    wire_envelope::Payload::TabHistoryDigest(TabHistoryDigest {
-                        head: Some(head),
-                    }),
+                    wire_envelope::Payload::TabHistoryDigest(TabHistoryDigest { head: Some(head) }),
                 );
                 control.send(bytes).await.is_ok()
             } else {
@@ -1266,8 +1268,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
                 accepted,
                 accepted_revision: None,
                 error_code: (!accepted).then_some(
-                    crate::proto::teamviewer::v1::ExternalDatasetPublishErrorCode::Internal
-                        as i32,
+                    crate::proto::teamviewer::v1::ExternalDatasetPublishErrorCode::Internal as i32,
                 ),
                 error_detail,
             };
@@ -2062,14 +2063,10 @@ mod tests {
 
         let first_payload = vec![9u8; 4096];
         let second_payload = b"control-frame".to_vec();
-        let encoder = crate::compress::StreamEncoder::new(crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL)
-            .expect("zstd encoder");
-        let egress = tokio::spawn(ws_egress_loop(
-            sink,
-            payload_rx,
-            Some(encoder),
-            metrics,
-        ));
+        let encoder =
+            crate::compress::StreamEncoder::new(crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL)
+                .expect("zstd encoder");
+        let egress = tokio::spawn(ws_egress_loop(sink, payload_rx, Some(encoder), metrics));
         payload_tx
             .send(Bytes::from(first_payload.clone()))
             .await
@@ -2234,8 +2231,8 @@ mod tests {
     #[tokio::test]
     async fn door_session_uplink_position_datagram_reaches_relay() {
         use crate::proto::teamviewer::v1::{
-            PlayerDelta, PlayerHandshakeRequest, PlayerPatchScope, PlayerUpsert,
-            UnreliableChannel, wire_envelope,
+            PlayerDelta, PlayerHandshakeRequest, PlayerPatchScope, PlayerUpsert, UnreliableChannel,
+            wire_envelope,
         };
         use crate::web_transport::{MpscReceiver, MpscSink};
         use prost::Message as _;
@@ -2269,7 +2266,8 @@ mod tests {
 
         let (inbound_tx, inbound_rx) = mpsc::channel::<Result<Bytes, io::Error>>(4);
         let (outbound_tx, mut outbound_rx) = mpsc::channel::<Bytes>(4);
-        let (datagram_tx, datagram_rx) = mpsc::channel::<crate::proto::teamviewer::v1::PlayerReportBundle>(8);
+        let (datagram_tx, datagram_rx) =
+            mpsc::channel::<crate::proto::teamviewer::v1::PlayerReportBundle>(8);
         let stream = WebMapFrameStream::new(MpscReceiver::new(inbound_rx));
         let sink = MpscSink::new(outbound_tx);
         let (movement_tx, _movement_rx) = watch::channel(None);
@@ -2379,8 +2377,8 @@ mod tests {
     #[tokio::test]
     async fn door_session_downlink_movement_datagram_granted_and_published() {
         use crate::proto::teamviewer::v1::{
-            PlayerDelta, PlayerHandshakeRequest, PlayerPatchScope, PlayerUpsert,
-            UnreliableChannel, wire_envelope,
+            PlayerDelta, PlayerHandshakeRequest, PlayerPatchScope, PlayerUpsert, UnreliableChannel,
+            wire_envelope,
         };
         use crate::web_transport::{MpscReceiver, MpscSink};
 
@@ -2515,18 +2513,20 @@ mod tests {
         assert!(!batch.chunks.is_empty());
         // movement 批载荷 = 裸 WebMap-channel Patch(与消费端角色无关的契约)
         let chunk = &batch.chunks[0][..];
-        let datagram_envelope = WireEnvelope::decode(Bytes::copy_from_slice(chunk))
-            .expect("movement chunk envelope");
+        let datagram_envelope =
+            WireEnvelope::decode(Bytes::copy_from_slice(chunk)).expect("movement chunk envelope");
         assert_eq!(datagram_envelope.channel, WireChannel::WebMap as i32);
         let Some(wire_envelope::Payload::Patch(patch)) = datagram_envelope.payload else {
             panic!("expected patch payload in movement chunk");
         };
-        assert!(patch
-            .players
-            .expect("players scope")
-            .upsert
-            .iter()
-            .any(|upsert| upsert.id == "downlink-player"));
+        assert!(
+            patch
+                .players
+                .expect("players scope")
+                .upsert
+                .iter()
+                .any(|upsert| upsert.id == "downlink-player")
+        );
 
         session.abort();
     }

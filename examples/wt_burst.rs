@@ -137,7 +137,10 @@ async fn run(server: &str, room: &str, cert_sha: &str) -> Anyhow {
                         if payload.starts_with(HEARTBEAT_MAGIC) && payload.len() >= 13 {
                             stats.received += 1;
                             let seq = u32::from_be_bytes([
-                                payload[9], payload[10], payload[11], payload[12],
+                                payload[9],
+                                payload[10],
+                                payload[11],
+                                payload[12],
                             ]);
                             stats.max_seq = stats.max_seq.max(seq);
                         } else {
@@ -193,7 +196,10 @@ async fn run(server: &str, room: &str, cert_sha: &str) -> Anyhow {
     let mut bulk_stream = match pending_bulk {
         Some((id, stream)) => {
             if id != announce.transfer_id {
-                bail!("缓存的 bulk 流自标识不匹配:{id} != {}", announce.transfer_id);
+                bail!(
+                    "缓存的 bulk 流自标识不匹配:{id} != {}",
+                    announce.transfer_id
+                );
             }
             stream
         }
@@ -201,7 +207,10 @@ async fn run(server: &str, room: &str, cert_sha: &str) -> Anyhow {
             let mut stream = session.accept_uni().await?;
             let stream_id = read_stream_id(&mut stream).await?;
             if stream_id != announce.transfer_id {
-                bail!("bulk 流自标识不匹配:{stream_id} != {}", announce.transfer_id);
+                bail!(
+                    "bulk 流自标识不匹配:{stream_id} != {}",
+                    announce.transfer_id
+                );
             }
             stream
         }
@@ -241,7 +250,11 @@ async fn run(server: &str, room: &str, cert_sha: &str) -> Anyhow {
     };
     // 服务端心跳按 100ms 周期编号,送达率按已发出的最大序号计
     // (周期抖动会让"时长/周期"高估发送量);max_seq 空洞即真实丢失
-    let expected = if hb_max_seq == u32::MAX { 0 } else { hb_max_seq as u64 + 1 };
+    let expected = if hb_max_seq == u32::MAX {
+        0
+    } else {
+        hb_max_seq as u64 + 1
+    };
     let samples = rtt_log.lock().expect("rtt log").clone();
 
     let window = PhaseWindow {
@@ -260,10 +273,18 @@ async fn run(server: &str, room: &str, cert_sha: &str) -> Anyhow {
         (hb_received as f64 / expected as f64).min(1.0)
     };
     let hb_lost_by_gap = (hb_max_seq as u64 + 1).saturating_sub(hb_received);
-    let ratio = if baseline_p95 > 0.0 { during_p95 / baseline_p95 } else { 1.0 };
+    let ratio = if baseline_p95 > 0.0 {
+        during_p95 / baseline_p95
+    } else {
+        1.0
+    };
     let integrity_ok = true; // 图案逐字节核对通过才会走到这里
     let tolerance = dgram_loss_tolerance();
-    let lost_ratio = if expected > 0 { hb_lost_by_gap as f64 / expected as f64 } else { 0.0 };
+    let lost_ratio = if expected > 0 {
+        hb_lost_by_gap as f64 / expected as f64
+    } else {
+        0.0
+    };
     let verdict_ok = integrity_ok && lost_ratio <= tolerance;
     let verdict = BurstVerdict {
         door: "webtransport".into(),
@@ -303,11 +324,8 @@ async fn connect(server: &str, cert_sha: &str) -> Result<wtransport::Connection>
         .ok_or_else(|| anyhow::anyhow!("TEAMVIEWER_BURST_SERVER 解析失败"))?;
     let hash_bytes: [u8; 32] = (0..32)
         .map(|index| {
-            u8::from_str_radix(
-                &cert_sha[index * 2..index * 2 + 2],
-                16,
-            )
-            .map_err(|error| anyhow::anyhow!("证书哈希 hex 解析失败:{error}"))
+            u8::from_str_radix(&cert_sha[index * 2..index * 2 + 2], 16)
+                .map_err(|error| anyhow::anyhow!("证书哈希 hex 解析失败:{error}"))
         })
         .collect::<Result<Vec<_>>>()?
         .try_into()

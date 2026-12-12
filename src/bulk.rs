@@ -14,8 +14,8 @@
 
 use std::collections::HashMap;
 use std::hash::Hasher;
-use std::time::Duration;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::{Mutex, mpsc};
@@ -30,8 +30,7 @@ pub(crate) const STREAM_PRIORITY: i32 = -10;
 #[cfg_attr(not(feature = "memory-debug"), allow(dead_code))]
 pub(crate) const MAX_BULK_BYTES: usize = 32 * 1024 * 1024;
 /// bulk 期间的门控心跳 datagram 周期(供突发压测统计 datagram 送达率)。
-pub(crate) const HEARTBEAT_INTERVAL: std::time::Duration =
-    std::time::Duration::from_millis(100);
+pub(crate) const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// 一次 bulk 传输请求。`content_type` 由触发方自定;突发压测把确定性
 /// 图案参数(如 `x-teamviewrelay-burst;seed=42`)编码在这里,接收端据此
@@ -79,7 +78,9 @@ impl Hub {
             .cloned()
             .collect();
         for id in ids {
-            let Some(sender) = sessions.get(&id) else { continue };
+            let Some(sender) = sessions.get(&id) else {
+                continue;
+            };
             match sender.try_send(request.clone()) {
                 Ok(()) => accepted.push(id),
                 Err(_) => {
@@ -107,9 +108,8 @@ impl Pacer {
         if rtt.is_zero() {
             return;
         }
-        let gap = Duration::from_secs_f64(
-            chunk_len as f64 * rtt.as_secs_f64() / INFLIGHT_TARGET as f64,
-        );
+        let gap =
+            Duration::from_secs_f64(chunk_len as f64 * rtt.as_secs_f64() / INFLIGHT_TARGET as f64);
         if gap > Duration::ZERO {
             tokio::time::sleep(gap).await;
         }

@@ -139,8 +139,8 @@ pub struct ZstdContinuousDecoder {
 
 impl ZstdContinuousDecoder {
     pub fn new() -> anyhow::Result<Self> {
-        let mut ctx = zstd_safe::DCtx::try_create()
-            .ok_or_else(|| anyhow::anyhow!("zstd DCtx 创建失败"))?;
+        let mut ctx =
+            zstd_safe::DCtx::try_create().ok_or_else(|| anyhow::anyhow!("zstd DCtx 创建失败"))?;
         ctx.set_parameter(zstd_safe::DParameter::WindowLogMax(23))
             .map_err(|code| anyhow::anyhow!("zstd 窗口上限设置失败:{code:?}"))?;
         Ok(Self {
@@ -193,9 +193,7 @@ pub struct PhaseWindow {
 impl PhaseWindow {
     pub fn record(&self, at: Instant, rtt_ms: f64, samples: &mut RttSamples) {
         match (self.started, self.ended) {
-            (Some(start), Some(end)) if at >= start && at <= end => {
-                samples.during.push(rtt_ms)
-            }
+            (Some(start), Some(end)) if at >= start && at <= end => samples.during.push(rtt_ms),
             (Some(start), None) if at >= start => samples.during.push(rtt_ms),
             _ => samples.baseline.push(rtt_ms),
         }
@@ -231,7 +229,8 @@ pub fn print_verdict(verdict: &BurstVerdict) {
     );
     println!(
         "rtt p95: baseline {:.0}ms -> during {:.0}ms (x{:.2})",
-        verdict.rtt_baseline_p95_ms, verdict.rtt_during_p95_ms,
+        verdict.rtt_baseline_p95_ms,
+        verdict.rtt_during_p95_ms,
         verdict.rtt_during_baseline_ratio_p95
     );
     println!(

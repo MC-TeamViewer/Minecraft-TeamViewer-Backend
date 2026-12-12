@@ -23,8 +23,7 @@ use crate::{
     bulk,
     cert::CertRuntime,
     config::WebTransportConfig,
-    door_control,
-    frame,
+    door_control, frame,
     proto::teamviewer::door::v1::door_control_frame::Payload as DoorControlPayload,
     relay::{MOVEMENT_CHUNK_MAX_BYTES, MovementBatch},
     web,
@@ -161,8 +160,12 @@ async fn accept_session(
         ?suite,
         "WebTransport session accepted"
     );
-    let mut session =
-        stream_bridge(connection, suite, state.config.zstd_compression_level, remote_addr.clone());
+    let mut session = stream_bridge(
+        connection,
+        suite,
+        state.config.zstd_compression_level,
+        remote_addr.clone(),
+    );
     // bulk 触发通道入表(debug 端点按表投递;会话死透时发送失败自然逐出)
     if let Some(bulk_tx) = session.bulk.take() {
         let hub_id = state.bulk_hub.register(bulk_tx).await;
@@ -184,7 +187,10 @@ fn wt_suite_from_query(query: &str) -> crate::compress::Suite {
                 .eq_ignore_ascii_case("suite")
                 .then_some(value.trim())
         })
-        .map_or(crate::compress::Suite::ZstdDict, crate::compress::Suite::from_query_value)
+        .map_or(
+            crate::compress::Suite::ZstdDict,
+            crate::compress::Suite::from_query_value,
+        )
 }
 
 fn stream_bridge(
@@ -223,8 +229,7 @@ fn stream_bridge(
     // bulk 任务的门控帧通道克隆(必须在 movement 任务 spawn 前建,它会把
     // door_frame_tx move 走)
     let bulk_door_tx = door_frame_tx.clone();
-    let mut dict_encoder =
-        door_control::DatagramDictEncoder::for_suite(suite, compression_level);
+    let mut dict_encoder = door_control::DatagramDictEncoder::for_suite(suite, compression_level);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -296,8 +301,8 @@ fn stream_bridge(
         let drain_connection = connection.clone();
         tokio::spawn(async move {
             while let Ok(datagram) = drain_connection.receive_datagram().await {
+                use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                 use prost::Message as _;
-use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                 let Ok(envelope) = WireEnvelope::decode(datagram.payload().as_ref()) else {
                     continue;
                 };
@@ -502,7 +507,10 @@ use crate::proto::teamviewer::v1::{WireChannel, WireEnvelope, wire_envelope};
                 debug!("WebTransport door-control stream failed");
                 return;
             };
-            if frame::write_frame(&mut door_stream, &first_frame).await.is_err() {
+            if frame::write_frame(&mut door_stream, &first_frame)
+                .await
+                .is_err()
+            {
                 debug!("WebTransport door-control first frame write failed");
                 return;
             }
@@ -955,7 +963,12 @@ mod tests {
                 .expect("incoming timeout")
                 .expect("session request");
             let connection = request.accept().await.expect("session accepted");
-            let _bridge = stream_bridge(connection, crate::compress::Suite::Plain, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL, "test-client".to_owned());
+            let _bridge = stream_bridge(
+                connection,
+                crate::compress::Suite::Plain,
+                crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+                "test-client".to_owned(),
+            );
         });
         let _ = runtime;
 
@@ -1010,7 +1023,12 @@ mod tests {
                 .expect("incoming timeout")
                 .expect("session request");
             let connection = request.accept().await.expect("session accepted");
-            let bridge = stream_bridge(connection, crate::compress::Suite::Plain, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL, "test-client".to_owned());
+            let bridge = stream_bridge(
+                connection,
+                crate::compress::Suite::Plain,
+                crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+                "test-client".to_owned(),
+            );
             bridges_tx.send(bridge).await.ok();
         });
         let _ = runtime;
@@ -1099,7 +1117,12 @@ mod tests {
                 .expect("incoming timeout")
                 .expect("session request");
             let connection = request.accept().await.expect("session accepted");
-            let bridge = stream_bridge(connection, crate::compress::Suite::Plain, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL, "test-client".to_owned());
+            let bridge = stream_bridge(
+                connection,
+                crate::compress::Suite::Plain,
+                crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+                "test-client".to_owned(),
+            );
             sessions_tx.send(bridge).await.ok();
         });
         let _ = runtime;
@@ -1195,7 +1218,12 @@ mod tests {
                 .expect("incoming timeout")
                 .expect("session request");
             let connection = request.accept().await.expect("session accepted");
-            let bridge = stream_bridge(connection, crate::compress::Suite::Zstd, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL, "test-client".to_owned());
+            let bridge = stream_bridge(
+                connection,
+                crate::compress::Suite::Zstd,
+                crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+                "test-client".to_owned(),
+            );
             bridges_tx.send(bridge).await.ok();
         });
         let _ = runtime;
@@ -1294,7 +1322,12 @@ mod tests {
                 .expect("incoming timeout")
                 .expect("session request");
             let connection = request.accept().await.expect("session accepted");
-            let bridge = stream_bridge(connection, crate::compress::Suite::ZstdDict, crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL, "test-client".to_owned());
+            let bridge = stream_bridge(
+                connection,
+                crate::compress::Suite::ZstdDict,
+                crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL,
+                "test-client".to_owned(),
+            );
             bridges_tx.send(bridge).await.ok();
         });
         let _ = runtime;

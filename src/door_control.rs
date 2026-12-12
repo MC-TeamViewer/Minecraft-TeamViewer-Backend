@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tracing::debug;
 
-use crate::compress::Suite;
 #[cfg(test)]
 use crate::compress::DEFAULT_STREAM_COMPRESSION_LEVEL;
+use crate::compress::Suite;
 // 门控帧自 proto 0.9.0-alpha.4 起归属传输层包 teamviewer.door.v1
 // (字段号与应用层迁移前逐一不变,线上字节零变化)。
 use crate::proto::teamviewer::door::v1::{
@@ -104,9 +104,7 @@ impl DatagramDictEncoder {
         let mut cctx = zstd_safe::CCtx::create();
         // 单帧独立压缩级别与流压缩同款;CDict 自带级别,此参数只作用于
         // 激活前的无字典路径
-        let _ = cctx.set_parameter(zstd_safe::CParameter::CompressionLevel(
-            compression_level,
-        ));
+        let _ = cctx.set_parameter(zstd_safe::CParameter::CompressionLevel(compression_level));
         DatagramDictEncoder {
             suite,
             compression_level,
@@ -318,7 +316,11 @@ mod tests {
 
     #[test]
     fn plain_suite_is_fully_inert() {
-        let mut encoder = DatagramDictEncoder::with_policy(Suite::Plain, small_policy(), DEFAULT_STREAM_COMPRESSION_LEVEL);
+        let mut encoder = DatagramDictEncoder::with_policy(
+            Suite::Plain,
+            small_policy(),
+            DEFAULT_STREAM_COMPRESSION_LEVEL,
+        );
         assert!(!encoder.compression_enabled() && !encoder.dict_enabled());
         // 不积累样本、不训练、原样透传
         assert!(encoder.observe(&batch_of(&[b"aaaa"]), t(0)).is_none());
@@ -331,7 +333,11 @@ mod tests {
 
     #[test]
     fn offer_ready_activation_gates_dictionary_compression() {
-        let mut encoder = DatagramDictEncoder::with_policy(Suite::ZstdDict, small_policy(), DEFAULT_STREAM_COMPRESSION_LEVEL);
+        let mut encoder = DatagramDictEncoder::with_policy(
+            Suite::ZstdDict,
+            small_policy(),
+            DEFAULT_STREAM_COMPRESSION_LEVEL,
+        );
         assert!(encoder.dict_enabled());
         // 阈值未到:不训练,datagram 走独立压缩(可无字典解出)
         let first = encoder
@@ -376,7 +382,11 @@ mod tests {
 
     #[test]
     fn lifecycle_keeps_only_current_and_previous() {
-        let mut encoder = DatagramDictEncoder::with_policy(Suite::ZstdDict, small_policy(), DEFAULT_STREAM_COMPRESSION_LEVEL);
+        let mut encoder = DatagramDictEncoder::with_policy(
+            Suite::ZstdDict,
+            small_policy(),
+            DEFAULT_STREAM_COMPRESSION_LEVEL,
+        );
         let train = |encoder: &mut DatagramDictEncoder, epoch: u64| {
             let mut samples = padded_samples(&format!("sample-{epoch}"), 10);
             samples.extend(padded_samples("shared-tail", 2));
@@ -480,9 +490,11 @@ mod tests {
 
     #[test]
     fn bulk_start_frame_round_trip_and_field_numbers_unchanged() {
-        let frame = decode_frame(
-            &bulk_start_frame("babc", 10 * 1024 * 1024, "x-teamviewrelay-burst;seed=42"),
-        )
+        let frame = decode_frame(&bulk_start_frame(
+            "babc",
+            10 * 1024 * 1024,
+            "x-teamviewrelay-burst;seed=42",
+        ))
         .expect("bulk frame decode");
         match frame.payload.expect("bulk payload") {
             DoorControlPayload::BulkTransferStart(start) => {

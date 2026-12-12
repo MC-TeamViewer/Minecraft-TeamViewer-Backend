@@ -18,21 +18,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use prost::Message as _;
+use quinn::rustls;
 use quinn::rustls::{
+    ClientConfig, DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime},
-    ClientConfig, DigitallySignedStruct, SignatureScheme,
 };
-use quinn::rustls as rustls;
 use teamviewrelay_rust::proto::teamviewer::door::v1::{
-    door_control_frame, DatagramDictReady, DoorControlFrame,
+    DatagramDictReady, DoorControlFrame, door_control_frame,
 };
 use teamviewrelay_rust::proto::teamviewer::v1::{
-    wire_envelope, PlayerDelta, PlayerHandshakeRequest, PlayerPatchScope, PlayerReportBundle,
-    PlayerUpsert, ResyncRequest, UnreliableChannel, WebMapHandshakeRequest, WireChannel,
-    WireEnvelope,
+    PlayerDelta, PlayerHandshakeRequest, PlayerPatchScope, PlayerReportBundle, PlayerUpsert,
+    ResyncRequest, UnreliableChannel, WebMapHandshakeRequest, WireChannel, WireEnvelope,
+    wire_envelope,
 };
 
 const ALPN_PLAIN: &str = "teamviewrelay/v1";
@@ -110,7 +110,11 @@ async fn run_case(alpn: &str, room: &str) -> Result<()> {
         assert_payload(&ack, "handshake_ack")?;
         println!(
             "  [{alpn}] 握手 ack 通(下行{})",
-            if expect_zstd { "zstd 连续流解码" } else { "裸 envelope" }
+            if expect_zstd {
+                "zstd 连续流解码"
+            } else {
+                "裸 envelope"
+            }
         );
 
         write_frame(&mut uplink, &resync_request()).await?;
@@ -197,9 +201,7 @@ async fn connect(alpn: &str) -> Result<quinn::Connection> {
     ));
     config.transport_config(Arc::new(quinn::TransportConfig::default()));
     endpoint.set_default_client_config(config);
-    let connection = endpoint
-        .connect(server_addr(), "127.0.0.1")?
-        .await?;
+    let connection = endpoint.connect(server_addr(), "127.0.0.1")?.await?;
     Ok(connection)
 }
 
@@ -228,7 +230,9 @@ fn web_handshake(room: &str, accepts_movement: bool) -> Vec<u8> {
 fn resync_request() -> Vec<u8> {
     let envelope = WireEnvelope {
         channel: WireChannel::WebMap as i32,
-        payload: Some(wire_envelope::Payload::ResyncRequest(ResyncRequest::default())),
+        payload: Some(wire_envelope::Payload::ResyncRequest(
+            ResyncRequest::default(),
+        )),
     };
     envelope.encode_to_vec()
 }
@@ -283,13 +287,15 @@ struct ZstdContinuousDecoder {
 
 impl ZstdContinuousDecoder {
     fn new() -> Result<Self> {
-        let mut ctx = zstd_safe::DCtx::try_create()
-            .ok_or_else(|| anyhow!("zstd DCtx 创建失败"))?;
+        let mut ctx = zstd_safe::DCtx::try_create().ok_or_else(|| anyhow!("zstd DCtx 创建失败"))?;
         ctx.set_parameter(zstd_safe::DParameter::WindowLogMax(
             MAX_DECOMPRESSION_WINDOW_LOG,
         ))
         .map_err(|code| anyhow!("zstd 窗口上限设置失败:{code:?}"))?;
-        Ok(Self { ctx, pending: Vec::new() })
+        Ok(Self {
+            ctx,
+            pending: Vec::new(),
+        })
     }
 
     fn drain(&mut self, chunk: &[u8]) -> Result<Vec<u8>> {
@@ -347,7 +353,10 @@ fn assert_payload(envelope: &WireEnvelope, expected: &str) -> Result<()> {
         _ => "(other)",
     };
     if actual != expected {
-        bail!("期望 {expected},收到 {actual}(channel={})", envelope.channel);
+        bail!(
+            "期望 {expected},收到 {actual}(channel={})",
+            envelope.channel
+        );
     }
     Ok(())
 }
@@ -405,7 +414,8 @@ async fn run_dict_case(room: &str) -> Result<()> {
         }
 
         // 装字典 + 客户端第 1 条单向流回 DictReady(单流,不关闭)
-        let mut dctx = zstd_safe::DCtx::try_create().ok_or_else(|| anyhow!("zstd DCtx 创建失败"))?;
+        let mut dctx =
+            zstd_safe::DCtx::try_create().ok_or_else(|| anyhow!("zstd DCtx 创建失败"))?;
         dctx.set_parameter(zstd_safe::DParameter::WindowLogMax(
             MAX_DECOMPRESSION_WINDOW_LOG,
         ))
@@ -423,7 +433,12 @@ async fn run_dict_case(room: &str) -> Result<()> {
         // 必不解,证明服务端真在用字典压缩
         let mut dict_proved = false;
         for _ in 0..1000 {
-            let datagram = match tokio::time::timeout(Duration::from_secs(5), connection.read_datagram()).await {
+            let datagram = match tokio::time::timeout(
+                Duration::from_secs(5),
+                connection.read_datagram(),
+            )
+            .await
+            {
                 Ok(Ok(datagram)) => datagram,
                 Ok(Err(error)) => bail!("datagram 读取失败:{error}"),
                 Err(_) => break, // 5 秒无 datagram:收尾并按已有证据判定
@@ -434,8 +449,8 @@ async fn run_dict_case(room: &str) -> Result<()> {
                 // in-flight 无字典帧(ready 生效前发出):跳过
                 _ => continue,
             };
-            let envelope =
-                WireEnvelope::decode(&window[..written]).context("字典 datagram 解出非法 envelope")?;
+            let envelope = WireEnvelope::decode(&window[..written])
+                .context("字典 datagram 解出非法 envelope")?;
             match envelope.payload {
                 Some(wire_envelope::Payload::Patch(patch)) => {
                     if patch
