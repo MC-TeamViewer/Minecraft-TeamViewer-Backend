@@ -138,6 +138,7 @@ export interface AdminPagePayload<T> {
 }
 
 export interface LastSeenHistoryRecord {
+  playerUuidSourceKind?: number | null;
   roomCode: string;
   sourceId: string;
   playerUuid: string;

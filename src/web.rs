@@ -87,7 +87,7 @@ impl Stream for WebMapFrameStream {
 const PROGRAM_VERSION: &str = concat!(
     "team-view-relay-rust-v",
     env!("CARGO_PKG_VERSION"),
-    "-proto0.9.0"
+    "-proto0.9.1"
 );
 
 #[derive(Clone)]
@@ -1236,7 +1236,9 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
                 }
                 Some(crate::proto::teamviewer::v1::external_dataset_publish::Update::RelationshipSnapshotChunk(chunk)) => {
                     if chunk.head.is_some() {
-                        let compatibility_tabs = chunk.players.iter().filter_map(|player| player.compatibility_tab_entry.clone()).collect::<Vec<_>>();
+                        let compatibility_tabs = chunk.players.iter()
+                            .filter(|player| player.uuid_source_kind != Some(crate::proto::teamviewer::v1::PlayerUuidSourceKind::OfflineDerived as i32))
+                            .filter_map(|player| player.compatibility_tab_entry.clone()).collect::<Vec<_>>();
                         if let Err(error) = relationships.upsert_chunk(&descriptor, &chunk, unix_millis()).await {
                             error_detail = Some(error.to_string());
                         } else {
@@ -1277,7 +1279,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
             if request.selectors.len() > 256 {
                 return true;
             }
-            let entries = relationships
+            let mut entries = relationships
                 .lookup(
                     &room,
                     request.dataset_id.as_deref(),
@@ -1286,6 +1288,13 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
                 )
                 .await
                 .unwrap_or_default();
+            if !profile.supports_uuid_source() {
+                for entry in entries.iter_mut().flatten() {
+                    if let Some(player) = &mut entry.player {
+                        player.uuid_source_kind = None;
+                    }
+                }
+            }
             let results = entries
                 .into_iter()
                 .enumerate()
@@ -1325,7 +1334,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
         Some(wire_envelope::Payload::PlayerRelationQueryRequest(request))
             if profile.supports_relationships() =>
         {
-            let (subjects, results) = relationships
+            let (mut subjects, mut results) = relationships
                 .relations(
                     &room,
                     request.dataset_id.as_deref(),
@@ -1338,6 +1347,16 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
                 .await
                 .unwrap_or_default();
             let limit = request.max_chunk_entries.unwrap_or(256).clamp(1, 256) as usize;
+            if !profile.supports_uuid_source() {
+                for entry in subjects
+                    .iter_mut()
+                    .chain(results.iter_mut().filter_map(|r| r.target.as_mut()))
+                {
+                    if let Some(player) = &mut entry.player {
+                        player.uuid_source_kind = None;
+                    }
+                }
+            }
             let filtered = results
                 .into_iter()
                 .filter(|result| {
@@ -2190,7 +2209,7 @@ mod tests {
             panic!("expected handshake ack");
         };
         assert!(ack.ready);
-        assert_eq!(ack.network_protocol_version, "0.9.0");
+        assert_eq!(ack.network_protocol_version, "0.9.1");
         assert_eq!(ack.room_code, "door-room");
         assert_eq!(ack.accepted_client_role, Some(ClientRole::Player as i32));
         // 声明回执:本测试 DoorSession 无 datagram 通道(None)→ 不启用

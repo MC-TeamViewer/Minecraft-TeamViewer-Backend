@@ -31,6 +31,11 @@ impl RelationshipStore {
         ] {
             sqlx::query(query).execute(&self.db).await?;
         }
+        if sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pragma_table_info('relationship_players') WHERE name='uuid_source_kind'")
+            .fetch_one(&self.db).await? == 0 {
+            sqlx::query("ALTER TABLE relationship_players ADD COLUMN uuid_source_kind INTEGER")
+                .execute(&self.db).await?;
+        }
         // Added after the initial table definition for existing installations.
         let _ = sqlx::query(
             "ALTER TABLE relationship_players ADD COLUMN normalized_name TEXT NOT NULL DEFAULT ''",
@@ -89,8 +94,8 @@ impl RelationshipStore {
     ) -> Result<()> {
         let mut tx = self.db.begin().await?;
         for player in players {
-            sqlx::query("INSERT INTO relationship_players (realm_id,dataset_id,player_id,uuid,name,aliases_json,affiliation_ids_json,observed_at,normalized_name) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(realm_id,dataset_id,player_id) DO UPDATE SET uuid=excluded.uuid,name=excluded.name,aliases_json=excluded.aliases_json,affiliation_ids_json=excluded.affiliation_ids_json,observed_at=excluded.observed_at,normalized_name=excluded.normalized_name")
-                .bind(&descriptor.realm_id).bind(&descriptor.dataset_id).bind(&player.player_id).bind(&player.uuid).bind(&player.name).bind(serde_json::to_string(&player.aliases)?).bind(serde_json::to_string(&player.affiliation_ids)?).bind(observed_at).bind(normalize(&player.name)).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO relationship_players (realm_id,dataset_id,player_id,uuid,name,aliases_json,affiliation_ids_json,observed_at,normalized_name,uuid_source_kind) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(realm_id,dataset_id,player_id) DO UPDATE SET uuid=excluded.uuid,name=excluded.name,aliases_json=excluded.aliases_json,affiliation_ids_json=excluded.affiliation_ids_json,observed_at=excluded.observed_at,normalized_name=excluded.normalized_name,uuid_source_kind=excluded.uuid_source_kind")
+                .bind(&descriptor.realm_id).bind(&descriptor.dataset_id).bind(&player.player_id).bind(&player.uuid).bind(&player.name).bind(serde_json::to_string(&player.aliases)?).bind(serde_json::to_string(&player.affiliation_ids)?).bind(observed_at).bind(normalize(&player.name)).bind(player.uuid_source_kind).execute(&mut *tx).await?;
         }
         for group in affiliations {
             sqlx::query("INSERT INTO relationship_affiliations (realm_id,dataset_id,affiliation_id,kind,name,parent_id,color_rgb) VALUES (?,?,?,?,?,?,?) ON CONFLICT(realm_id,dataset_id,affiliation_id) DO UPDATE SET kind=excluded.kind,name=excluded.name,parent_id=excluded.parent_id,color_rgb=excluded.color_rgb")
@@ -127,7 +132,7 @@ impl RelationshipStore {
         let mut result = Vec::new();
         for selector in selectors {
             let mut query = String::from(
-                "SELECT player_id,uuid,name,affiliation_ids_json,observed_at FROM relationship_players WHERE realm_id = ? AND dataset_id = ?",
+                "SELECT player_id,uuid,uuid_source_kind,name,affiliation_ids_json,observed_at FROM relationship_players WHERE realm_id = ? AND dataset_id = ?",
             );
             let value = match &selector.selector {
                 Some(crate::proto::teamviewer::v1::player_selector::Selector::PlayerId(v)) => {
@@ -194,7 +199,7 @@ impl RelationshipStore {
         now: i64,
     ) -> Result<Vec<PlayerDirectoryEntry>> {
         let dataset = self.dataset_id(realm, dataset).await?;
-        let rows = sqlx::query("SELECT player_id,uuid,name,affiliation_ids_json,observed_at FROM relationship_players WHERE realm_id = ? AND dataset_id = ? ORDER BY player_id").bind(realm).bind(&dataset).fetch_all(&self.db).await?;
+        let rows = sqlx::query("SELECT player_id,uuid,uuid_source_kind,name,affiliation_ids_json,observed_at FROM relationship_players WHERE realm_id = ? AND dataset_id = ? ORDER BY player_id").bind(realm).bind(&dataset).fetch_all(&self.db).await?;
         self.rows_to_entries(realm, &dataset, rows, now).await
     }
 
@@ -232,6 +237,7 @@ impl RelationshipStore {
                     player: Some(PlayerIdentityRecord {
                         player_id: row.get("player_id"),
                         uuid: row.get("uuid"),
+                        uuid_source_kind: row.get("uuid_source_kind"),
                         name: row.get("name"),
                         aliases: Vec::new(),
                         affiliation_ids: ids.clone(),
@@ -330,6 +336,7 @@ mod tests {
         PlayerIdentityRecord {
             player_id: id.to_owned(),
             uuid: Some(id.to_owned()),
+            uuid_source_kind: Some(2),
             name: name.to_owned(),
             affiliation_ids: affiliations
                 .iter()
@@ -349,6 +356,31 @@ mod tests {
         PlayerSelector {
             selector: Some(player_selector::Selector::PlayerId(id.to_owned())),
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_directory_migration_preserves_unknown_uuid_source() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let store = RelationshipStore::new(db.clone());
+        store.initialize().await.unwrap();
+        sqlx::query("ALTER TABLE relationship_players DROP COLUMN uuid_source_kind")
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO relationship_players (realm_id,dataset_id,player_id,uuid,name,aliases_json,affiliation_ids_json,observed_at,normalized_name) VALUES ('realm','politics','p','old-uuid','Steve','[]','[]',1000,'steve')")
+            .execute(&db)
+            .await
+            .unwrap();
+
+        store.initialize().await.unwrap();
+        store.initialize().await.unwrap();
+        let matches = store
+            .lookup("realm", Some("politics"), &[selector_name("Steve")], 1000)
+            .await
+            .unwrap();
+        let player = matches[0][0].player.as_ref().unwrap();
+        assert_eq!(player.uuid.as_deref(), Some("old-uuid"));
+        assert_eq!(player.uuid_source_kind, None);
     }
 
     #[tokio::test]
@@ -418,6 +450,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(matches[0].len(), 2);
+        assert_eq!(
+            matches[0][0].player.as_ref().unwrap().uuid_source_kind,
+            Some(2)
+        );
         assert!(matches[0].iter().all(|entry| entry.stale));
 
         let (_, relations) = store

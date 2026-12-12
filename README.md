@@ -44,22 +44,26 @@ curl --fail http://127.0.0.1:8765/health
 
 ## 协议兼容矩阵
 
-服务端当前协议为 `0.8.0`，最低支持 `0.6.1`。握手要求客户端和服务端声明的
+服务端当前协议为 `0.9.1`，最低支持 `0.6.1`。握手要求客户端和服务端声明的
 `[minimum_compatible_network_protocol_version, network_protocol_version]` 区间相交；实际功能按双方都支持的最高版本选择。
 
 兼容策略集中在 `src/protocol_compat.rs`，领域状态始终使用当前模型，只有连接边界上的 handshake、snapshot、patch、digest
 和入站报告会经过 profile 投影。管理后台会显示每个在线连接的 epoch 和命中的规则。
 
+低于 `0.9.1` 的连接均命中 `omit_uuid_source`：保留玩家 UUID，在计算补丁和摘要前移除 UUID 来源。该规则已计入下表。PRTS 位置源要求后端支持 `0.9.1`，离线推导的 UUID 不作为已核实的身份。
+
 | 客户端 epoch | 活跃兼容规则数 | 主要适配 |
 | --- | ---: | --- |
-| `0.6.1` | 7 | 移除 battle mode、角色、last seen、来源元数据和 Tab History；clear-fields 回退；legacy digest |
-| `0.6.2` | 6 | 角色、last seen、来源元数据、clear-fields、Tab History、legacy digest |
-| `0.6.3` | 5 | last seen、来源元数据、clear-fields、Tab History、legacy digest |
-| `0.6.4` | 4 | 来源元数据、clear-fields、Tab History、legacy digest |
-| `0.6.5` | 2 | Tab History、legacy digest |
-| `0.7.0` | 1 | legacy battle chunk digest |
-| `0.7.1` | 0 | 保留实时状态、Tab 历史，不开放关系查询 |
-| `0.8.0` | 0 | 当前合同，支持外部目录和关系查询 |
+| `0.6.1` | 8 | 移除 battle mode、角色、last seen、位置来源和 Tab History；clear-fields 回退；legacy digest |
+| `0.6.2` | 7 | 角色、last seen、位置来源、clear-fields、Tab History、legacy digest |
+| `0.6.3` | 6 | last seen、位置来源、clear-fields、Tab History、legacy digest |
+| `0.6.4` | 5 | 位置来源、clear-fields、Tab History、legacy digest |
+| `0.6.5` | 3 | Tab History、legacy digest |
+| `0.7.0` | 2 | legacy battle chunk digest |
+| `0.7.1` | 1 | 保留实时状态、Tab 历史，不开放关系查询 |
+| `0.8.0` | 1 | 支持外部目录和关系查询 |
+| `0.8.1` 至 `0.9.0` | 1 | 省略 UUID 来源 |
+| `0.9.1` | 0 | 在线、离线及目录记录支持 UUID 来源 |
 
 以后升级协议时，必须同时：新增或更新 epoch 能力、为真实投影登记稳定规则 ID、补边界与摘要向量测试，并确认管理后台能枚举新规则。
 提高最低兼容版本时，应在同一提交中删除已不可触发的 epoch、规则和测试。

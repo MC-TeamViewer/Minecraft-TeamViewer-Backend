@@ -23,6 +23,7 @@ import type {
 
 type HistoryKind = "last-seen" | "tab";
 type HistoryRecord = LastSeenHistoryRecord | TabHistoryRecord;
+const uuidSources = ["未知", "游戏内档案", "外部来源", "在线 Tab", "历史 Tab", "玩家目录", "离线名称推导（未核实）"];
 
 const props = defineProps<{
   kind: HistoryKind;
@@ -204,6 +205,9 @@ watch(() => props.refreshKey, () => {
         <el-table-column prop="roomCode" label="房间" min-width="130" show-overflow-tooltip />
         <el-table-column prop="sourceId" label="来源" min-width="200" show-overflow-tooltip />
         <el-table-column prop="playerName" label="玩家" min-width="140" show-overflow-tooltip />
+        <el-table-column label="UUID 来源" min-width="180">
+          <template #default="{ row }">{{ uuidSources[row.playerUuidSourceKind] ?? "未知" }}</template>
+        </el-table-column>
         <el-table-column prop="playerUuid" label="UUID" min-width="260" show-overflow-tooltip />
         <el-table-column label="维度 / 坐标" min-width="240">
           <template #default="{ row }">
