@@ -129,43 +129,13 @@ async fn accept_session(
         .await
         .context("WebTransport session timeout")??;
     let remote_addr = request.remote_address();
-    let raw_target = request.path().to_owned();
-    let user_agent = request.user_agent().map(str::to_owned);
-    // 套协商经 URL query(?suite=<token>),path 与 query 先分离再比较
-    let (path, query) = match raw_target.split_once('?') {
-        Some((path, query)) => (path, query),
-        None => (raw_target.as_str(), ""),
-    };
-    if !matches!(path, WEB_TRANSPORT_PATH | LEGACY_WEB_TRANSPORT_PATH) {
-        drop(request.not_found());
-        anyhow::bail!("unexpected WebTransport path: {raw_target}");
-    }
-
-    // 压缩套协商搭 extended CONNECT 便车(0 额外 RTT),**URL query 是唯一
-    // 权威来源**:`?suite=<plain|zstd|zstd-dict>`,不指定默认 zstd-dict
-    // (压缩率最高)。浏览器脚本必须显式声明——Chromium 不把 `WT-Protocol`
-    // 回执暴露到 `session.protocol`(2026-09-11 抓包实证:裸 token 回执在线、
-    // 会话建立,脚本仍读到空串,全部下行按 plain 解失败),`WT-Available-
-    // Protocols` offer 头因此不参与决策。选定套仍以**裸 token** 回显
-    // WT-Protocol(带引号回显会使 Chrome 立即中止会话建立,见 42c47f9),
-    // 回显仅作未来浏览器实现协商语义后的前向兼容。
-    let suite = wt_suite_from_query(query);
-    let connection = request
-        .accept_with_headers([("wt-protocol", suite.wt_protocol_value())])
-        .await?;
+    let (connection, suite) = accept_connect(request).await?;
     let trusted_peer = crate::proxy_ip::trusted_source_peer(
         &state.config.trusted_source_networks,
         remote_addr.ip(),
         &Default::default(),
     );
     let remote_addr = remote_addr.to_string();
-    info!(
-        %remote_addr,
-        path = %raw_target,
-        user_agent = user_agent.as_deref().unwrap_or("unknown"),
-        ?suite,
-        "WebTransport session accepted"
-    );
     let mut session = stream_bridge(
         connection,
         suite,
@@ -179,6 +149,43 @@ async fn accept_session(
     }
     web::serve_web_map_session(session, state, remote_addr, trusted_peer).await;
     Ok(())
+}
+
+async fn accept_connect(
+    request: wtransport::endpoint::SessionRequest,
+) -> anyhow::Result<(wtransport::Connection, crate::compress::Suite)> {
+    let raw_target = request.path().to_owned();
+    // 套协商经 URL query(?suite=<token>),path 与 query 先分离再比较
+    let (path, query) = match raw_target.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (raw_target.as_str(), ""),
+    };
+    if !matches!(path, WEB_TRANSPORT_PATH | LEGACY_WEB_TRANSPORT_PATH) {
+        request.not_found().await;
+        anyhow::bail!("unknown WebTransport path: {path}; use {WEB_TRANSPORT_PATH}");
+    }
+
+    // 压缩套协商搭 extended CONNECT 便车(0 额外 RTT),**URL query 是唯一
+    // 权威来源**:`?suite=<plain|zstd|zstd-dict>`,不指定默认 zstd-dict
+    // (压缩率最高)。浏览器脚本必须显式声明——Chromium 不把 `WT-Protocol`
+    // 回执暴露到 `session.protocol`(2026-09-11 抓包实证:裸 token 回执在线、
+    // 会话建立,脚本仍读到空串,全部下行按 plain 解失败),`WT-Available-
+    // Protocols` offer 头因此不参与决策。选定套仍以**裸 token** 回显
+    // WT-Protocol(带引号回显会使 Chrome 立即中止会话建立,见 42c47f9),
+    // 回显仅作未来浏览器实现协商语义后的前向兼容。
+    let suite = wt_suite_from_query(query);
+    let user_agent = request.user_agent().map(str::to_owned);
+    let connection = request
+        .accept_with_headers([("wt-protocol", suite.wt_protocol_value())])
+        .await?;
+    info!(
+        remote_addr = %connection.remote_address(),
+        %path,
+        user_agent = user_agent.as_deref().unwrap_or("unknown"),
+        ?suite,
+        "WebTransport session accepted"
+    );
+    Ok((connection, suite))
 }
 
 /// 从 CONNECT 目标 URL 的 query 串解析压缩套:`suite=<plain|zstd|zstd-dict>`。
@@ -772,7 +779,7 @@ mod tests {
                     {
                         // 接受会话让客户端 connect() 完成;之后等客户端先关闭,
                         // 避免服务端先 drop Connection 发出 close(0) 干扰握手结果
-                        if let Ok(connection) = request.accept().await {
+                        if let Ok((connection, _)) = accept_connect(request).await {
                             let _ =
                                 tokio::time::timeout(HANDSHAKE_TIMEOUT, connection.closed()).await;
                         }
@@ -799,6 +806,31 @@ mod tests {
                 false
             }
         }
+    }
+
+    #[tokio::test]
+    async fn websocket_path_returns_http_rejection_instead_of_connection_close() {
+        let dir = temp_dir("reject-path");
+        let cert = write_test_cert(&dir, "a", &["a.example.com"]);
+        let config = wt_config(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            vec![cert_identity(&cert, true)],
+            7 * 24 * 60 * 60,
+        );
+        let (addr, _runtime) = start_endpoint(&config).await.expect("endpoint");
+        let client = Endpoint::client(
+            ClientConfig::builder()
+                .with_bind_default()
+                .with_server_certificate_hashes([cert.digest])
+                .dns_resolver(StaticDnsResolver)
+                .build(),
+        )
+        .expect("client");
+        let url = format!("https://a.example.com:{}/mc-client?suite=zstd", addr.port());
+        assert!(matches!(
+            client.connect(url).await,
+            Err(wtransport::error::ConnectingError::SessionRejected)
+        ));
     }
 
     #[tokio::test]

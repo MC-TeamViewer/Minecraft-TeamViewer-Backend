@@ -628,7 +628,10 @@ pub(crate) async fn serve_web_map_session(
                 &handshake.minimum_compatible_network_protocol_version,
             ) {
                 Ok(profile) => profile,
-                Err(_error) => return,
+                Err(error) => {
+                    door_reject(&mut writer_sink, WireChannel::WebMap, error.reason()).await;
+                    return;
+                }
             };
             // 客户端声明可消费 movement datagram(0.9.0 列表或 0.8.1 布尔映射)
             // 且 本连接 datagram 预算装得下 movement 块;回执 = 声明 ∩ 已知值
@@ -1687,7 +1690,7 @@ async fn reject(socket: &mut HttpWebSocket, channel: WireChannel, reason: &str) 
         .await;
 }
 
-/// 无 path 门(WT/QUIC)会话的握手拒绝:回一帧 ready=false 的握手应答后直接结束会话,
+/// 会话握手拒绝:回一帧 ready=false 的握手应答后直接结束会话,
 /// 连接随会话帧流 drop 而关闭。
 async fn door_reject<Si>(writer_sink: &mut Si, channel: WireChannel, reason: &str)
 where

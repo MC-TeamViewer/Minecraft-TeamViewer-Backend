@@ -163,6 +163,16 @@ async def case_e_client_side_garbage_rejected() -> None:
     raise AssertionError("垃圾压缩块必须让持久解压器报错")
 
 
+async def case_web_handshake_rejection() -> None:
+    hello = envelope(web_handshake())
+    hello.web_map_handshake_request.network_protocol_version = "invalid"
+    async with websockets.connect(WS_URL, compression=None) as ws:
+        await ws.send(hello.SerializeToString())
+        ack = (await recv_envelope(ws, None)).handshake_ack
+        assert not ack.ready and ack.reject_reason == "invalid_protocol_version", ack
+    print("WS WebMap handshake rejection: PASS")
+
+
 async def case_root_and_legacy_routes() -> None:
     url = urlsplit(WS_URL)
     if url.path not in ('', '/'):
@@ -196,6 +206,7 @@ async def main() -> None:
     await case_c_zstd_negotiated()
     await case_d_plain_subprotocol()
     await case_e_client_side_garbage_rejected()
+    await case_web_handshake_rejection()
     await case_root_and_legacy_routes()
     print("WS 门协商矩阵全部通过")
 
