@@ -5,7 +5,7 @@ use crate::proto::teamviewer::v1::{
 };
 use serde_json::{Map, Value, json};
 
-pub const CURRENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 9, 0);
+pub const CURRENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 9, 1);
 pub const MINIMUM_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 6, 1);
 
 /// 客户端声明可消费的不可靠 datagram 通道集合(按协议版本归一):
@@ -88,10 +88,11 @@ pub enum ProtocolEpoch {
     V0_7_1,
     V0_8_0,
     V0_8_1,
+    V0_9_1,
 }
 
 impl ProtocolEpoch {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::V0_6_1,
         Self::V0_6_2,
         Self::V0_6_3,
@@ -101,6 +102,7 @@ impl ProtocolEpoch {
         Self::V0_7_1,
         Self::V0_8_0,
         Self::V0_8_1,
+        Self::V0_9_1,
     ];
 
     pub const fn version(self) -> ProtocolVersion {
@@ -114,6 +116,7 @@ impl ProtocolEpoch {
             Self::V0_7_1 => ProtocolVersion::new(0, 7, 1),
             Self::V0_8_0 => ProtocolVersion::new(0, 8, 0),
             Self::V0_8_1 => ProtocolVersion::new(0, 8, 1),
+            Self::V0_9_1 => ProtocolVersion::new(0, 9, 1),
         }
     }
 
@@ -141,10 +144,11 @@ pub enum CompatibilityRuleId {
     FullSnapshotForClearFields,
     DisableTabHistory,
     LegacyBattleChunkDigest,
+    OmitUuidSource,
 }
 
 impl CompatibilityRuleId {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::OmitBattleChunkMode,
         Self::DefaultPlayerRole,
         Self::OmitLastSeenPlayers,
@@ -152,6 +156,7 @@ impl CompatibilityRuleId {
         Self::FullSnapshotForClearFields,
         Self::DisableTabHistory,
         Self::LegacyBattleChunkDigest,
+        Self::OmitUuidSource,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -163,6 +168,7 @@ impl CompatibilityRuleId {
             Self::FullSnapshotForClearFields => "full_snapshot_for_clear_fields",
             Self::DisableTabHistory => "disable_tab_history",
             Self::LegacyBattleChunkDigest => "legacy_battle_chunk_digest",
+            Self::OmitUuidSource => "omit_uuid_source",
         }
     }
 
@@ -176,6 +182,7 @@ impl CompatibilityRuleId {
             }
             Self::DisableTabHistory => ProtocolVersion::new(0, 7, 0),
             Self::LegacyBattleChunkDigest => ProtocolVersion::new(0, 7, 1),
+            Self::OmitUuidSource => ProtocolEpoch::V0_9_1.version(),
         }
     }
 
@@ -188,6 +195,7 @@ impl CompatibilityRuleId {
             Self::FullSnapshotForClearFields => "字段删除时重建受影响对象",
             Self::DisableTabHistory => "不声明、接收或持久化 Tab 历史能力",
             Self::LegacyBattleChunkDigest => "使用旧版 keyed 战区摘要合同",
+            Self::OmitUuidSource => "移除玩家 UUID 来源",
         }
     }
 
@@ -298,6 +306,10 @@ impl ProtocolProfile {
     pub fn supports_relationships(self) -> bool {
         self.negotiated >= ProtocolVersion::new(0, 8, 0)
     }
+
+    pub fn supports_uuid_source(self) -> bool {
+        self.negotiated >= ProtocolEpoch::V0_9_1.version()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -321,7 +333,8 @@ pub fn project_snapshot(
     profile: ProtocolProfile,
     snapshot: Arc<SnapshotFull>,
 ) -> Arc<SnapshotFull> {
-    let needs_projection = !profile.supports_battle_chunk_mode()
+    let needs_projection = !profile.supports_uuid_source()
+        || !profile.supports_battle_chunk_mode()
         || !profile.supports_last_seen_players()
         || !profile.supports_player_source_metadata()
         || !profile.supports_tab_history();
@@ -339,6 +352,14 @@ pub fn project_snapshot(
     }
     if !profile.supports_last_seen_players() {
         projected.last_seen_players.clear();
+    }
+    if !profile.supports_uuid_source() {
+        for player in projected.players.values_mut() {
+            player.player_uuid_source_kind = None;
+        }
+        for player in projected.last_seen_players.values_mut() {
+            player.player_uuid_source_kind = None;
+        }
     }
     if !profile.supports_player_source_metadata() {
         for player in projected.players.values_mut() {
@@ -652,18 +673,19 @@ mod tests {
     #[test]
     fn epoch_rule_matrix_is_explicit() {
         for (version, epoch, count) in [
-            ("0.6.1", ProtocolEpoch::V0_6_1, 7),
-            ("0.6.2", ProtocolEpoch::V0_6_2, 6),
-            ("0.6.3", ProtocolEpoch::V0_6_3, 5),
-            ("0.6.4", ProtocolEpoch::V0_6_4, 4),
-            ("0.6.5", ProtocolEpoch::V0_6_5, 2),
-            ("0.7.0", ProtocolEpoch::V0_7_0, 1),
-            ("0.7.1", ProtocolEpoch::V0_7_1, 0),
-            ("0.8.0", ProtocolEpoch::V0_8_0, 0),
-            ("0.8.1", ProtocolEpoch::V0_8_1, 0),
+            ("0.6.1", ProtocolEpoch::V0_6_1, 8),
+            ("0.6.2", ProtocolEpoch::V0_6_2, 7),
+            ("0.6.3", ProtocolEpoch::V0_6_3, 6),
+            ("0.6.4", ProtocolEpoch::V0_6_4, 5),
+            ("0.6.5", ProtocolEpoch::V0_6_5, 3),
+            ("0.7.0", ProtocolEpoch::V0_7_0, 2),
+            ("0.7.1", ProtocolEpoch::V0_7_1, 1),
+            ("0.8.0", ProtocolEpoch::V0_8_0, 1),
+            ("0.8.1", ProtocolEpoch::V0_8_1, 1),
             // 0.9.0 纯增量(仅握手能力位),尚无投影规则;未设独立 epoch,
             // 投影层面按 0.8.1 处理
-            ("0.9.0", ProtocolEpoch::V0_8_1, 0),
+            ("0.9.0", ProtocolEpoch::V0_8_1, 1),
+            ("0.9.1", ProtocolEpoch::V0_9_1, 0),
         ] {
             let profile = ProtocolProfile::negotiate(version, "0.6.1").expect("supported");
             assert_eq!(profile.epoch(), epoch);
@@ -741,12 +763,37 @@ mod tests {
             {"protocolVersion":"0.7.1", "connected":true},
             {"protocolVersion":"0.6.1", "connected":false}
         ]));
-        assert_eq!(overview.summary["registeredRuleCount"], 7);
-        assert_eq!(overview.summary["compatibilityConnectionCount"], 1);
-        assert_eq!(overview.summary["activeRuleBindingCount"], 4);
-        assert_eq!(overview.connection_details[0]["compatibilityRuleCount"], 4);
-        assert_eq!(overview.connection_details[1]["compatibilityRuleCount"], 0);
-        assert_eq!(overview.connection_details[2]["compatibilityRuleCount"], 7);
+        assert_eq!(overview.summary["registeredRuleCount"], 8);
+        assert_eq!(overview.summary["compatibilityConnectionCount"], 2);
+        assert_eq!(overview.summary["activeRuleBindingCount"], 6);
+        assert_eq!(overview.connection_details[0]["compatibilityRuleCount"], 5);
+        assert_eq!(overview.connection_details[1]["compatibilityRuleCount"], 1);
+        assert_eq!(overview.connection_details[2]["compatibilityRuleCount"], 8);
+    }
+
+    #[test]
+    fn only_new_peers_receive_uuid_provenance() {
+        let mut snapshot = SnapshotFull::default();
+        snapshot
+            .players
+            .entry("a".into())
+            .or_default()
+            .player_uuid_source_kind = Some(6);
+        snapshot
+            .last_seen_players
+            .entry("b".into())
+            .or_default()
+            .player_uuid_source_kind = Some(6);
+        let snapshot = Arc::new(snapshot);
+        for (version, expected) in [("0.9.0", None), ("0.9.1", Some(6))] {
+            let profile = ProtocolProfile::negotiate(version, "0.6.1").unwrap();
+            let view = project_snapshot(profile, snapshot.clone());
+            assert_eq!(view.players["a"].player_uuid_source_kind, expected);
+            assert_eq!(
+                view.last_seen_players["b"].player_uuid_source_kind,
+                expected
+            );
+        }
     }
 
     #[test]

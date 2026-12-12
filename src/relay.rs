@@ -2839,6 +2839,7 @@ impl Relay {
                         "roomCode":source.room,
                         "sourceId":source_id,
                         "playerUuid":if data.player_uuid.is_empty() { id } else { &data.player_uuid },
+                        "playerUuidSourceKind":data.player_uuid_source_kind,
                         "playerName":data.player_name,
                         "x":data.x,"y":data.y,"z":data.z,"dimension":data.dimension,
                         "lastSeenAtUtcMs":data.last_seen_at_utc_ms,
@@ -3362,6 +3363,10 @@ fn strip_player_positions(patch: &mut Patch, delivered: &SnapshotFull) {
             dimension: None,
             player_name: changed_field(&new.player_name, &old.player_name),
             player_uuid: changed_field(&new.player_uuid, &old.player_uuid),
+            player_uuid_source_kind: changed_field(
+                &new.player_uuid_source_kind,
+                &old.player_uuid_source_kind,
+            ),
             health: changed_field(&new.health, &old.health),
             max_health: changed_field(&new.max_health, &old.max_health),
             armor: changed_field(&new.armor, &old.armor),
@@ -3619,6 +3624,7 @@ fn player_delta(value: &PlayerData) -> PlayerDelta {
         dimension: Some(value.dimension.clone()),
         player_name: value.player_name.clone(),
         player_uuid: value.player_uuid.clone(),
+        player_uuid_source_kind: value.player_uuid_source_kind,
         health: value.health,
         max_health: value.max_health,
         armor: value.armor,
@@ -3778,6 +3784,9 @@ fn apply_player_delta(value: &mut PlayerData, delta: PlayerDelta) {
     }
     if let Some(v) = delta.player_uuid {
         value.player_uuid = Some(v);
+    }
+    if let Some(v) = delta.player_uuid_source_kind {
+        value.player_uuid_source_kind = Some(v);
     }
     if let Some(v) = delta.health {
         value.health = Some(v);
@@ -4111,6 +4120,7 @@ fn clear_player_fields(value: &mut PlayerData, fields: &[String]) {
             "vz" => value.vz = None,
             "playerName" => value.player_name = None,
             "playerUuid" | "playerUUID" => value.player_uuid = None,
+            "playerUuidSourceKind" => value.player_uuid_source_kind = None,
             "health" => value.health = None,
             "maxHealth" => value.max_health = None,
             "armor" => value.armor = None,
@@ -4181,6 +4191,7 @@ fn player_cleared_fields(old: &PlayerData, new: &PlayerData) -> Vec<String> {
     cleared!(vz, "vz");
     cleared!(player_name, "playerName");
     cleared!(player_uuid, "playerUUID");
+    cleared!(player_uuid_source_kind, "playerUuidSourceKind");
     cleared!(health, "health");
     cleared!(max_health, "maxHealth");
     cleared!(armor, "armor");
@@ -4294,7 +4305,8 @@ fn player_mark_json(mark: &PlayerMark) -> Value {
 fn player_json_map(players: &HashMap<String, PlayerData>) -> Value {
     Value::Object(players.iter().map(|(id, player)| {
         (id.clone(), json!({"x": player.x, "y": player.y, "z": player.z, "dimension": player.dimension,
-            "playerName": player.player_name, "playerUUID": player.player_uuid}))
+            "playerName": player.player_name, "playerUUID": player.player_uuid,
+            "playerUuidSourceKind":player.player_uuid_source_kind}))
     }).collect())
 }
 
@@ -4546,6 +4558,12 @@ fn write_i64_field(writer: &mut Sha1Writer, first: &mut bool, name: &str, value:
     serde_json::to_writer(writer, &value).expect("hash writer cannot fail");
 }
 
+fn uuid_source_name(value: Option<i32>) -> Option<&'static str> {
+    crate::proto::teamviewer::v1::PlayerUuidSourceKind::try_from(value?)
+        .ok()
+        .map(|kind| kind.as_str_name())
+}
+
 fn player_json(player: &PlayerData) -> Value {
     prune_nulls(json!({
         "x":player.x,"y":player.y,"z":player.z,"vx":player.vx,"vy":player.vy,"vz":player.vz,
@@ -4556,6 +4574,7 @@ fn player_json(player: &PlayerData) -> Value {
         "positionSourceKind":player.position_source_kind.and_then(|value| PlayerPositionSourceKind::try_from(value).ok()).map(|value| value.as_str_name()),
         "positionSourceDisplayName":player.position_source_display_name,
         "positionResolution":player.position_resolution,
+        "playerUuidSourceKind":uuid_source_name(player.player_uuid_source_kind),
     }))
 }
 
@@ -4609,6 +4628,7 @@ fn last_seen_json(player: &LastSeenPlayerData) -> Value {
         "x":player.x,"y":player.y,"z":player.z,"dimension":player.dimension,
         "playerName":player.player_name,"playerUUID":player.player_uuid,
         "lastSeenAtUtcMs":player.last_seen_at_utc_ms,
+        "playerUuidSourceKind":uuid_source_name(player.player_uuid_source_kind),
         "positionObservedAtUtcMs":player.position_observed_at_utc_ms,
         "offlineDetectedAtUtcMs":player.offline_detected_at_utc_ms,
     }))
@@ -5007,6 +5027,42 @@ mod tests {
         let players = patch.players.expect("players");
         assert_eq!(players.upsert.len(), 1);
         assert_eq!(players.delete, vec!["deleted"]);
+    }
+
+    #[test]
+    fn uuid_source_only_changes_affect_current_patches_and_digests() {
+        use crate::proto::teamviewer::v1::PlayerUuidSourceKind;
+
+        let mut old = SnapshotFull::default();
+        add_player(&mut old.players, "p", "Steve", 1.0, 20.0);
+        let mut new = old.clone();
+        let derived = Some(PlayerUuidSourceKind::OfflineDerived as i32);
+        new.players.get_mut("p").unwrap().player_uuid_source_kind = derived;
+        for version in ["0.9.0", "0.9.1"] {
+            let profile = protocol_profile(version);
+            let before = project_snapshot(profile, Arc::new(old.clone()));
+            let after = project_snapshot(profile, Arc::new(new.clone()));
+            let digest = |s| snapshot_digest_with_battle_digest(s, String::new(), profile);
+            let patch = build_patch(&before, &after);
+            if version == "0.9.0" {
+                assert_eq!(digest(&before), digest(&after));
+                assert!(patch.is_none());
+                continue;
+            }
+            assert_ne!(digest(&before), digest(&after));
+            let mut patch = patch.unwrap();
+            strip_player_positions(&mut patch, &before);
+            let players = patch.players.unwrap();
+            let delta = players.upsert[0].data.as_ref().unwrap();
+            assert_eq!(delta.player_uuid_source_kind, derived);
+            assert_eq!(delta.x, None);
+            let mut clear = build_patch(&after, &before).unwrap();
+            strip_player_positions(&mut clear, &after);
+            assert_eq!(
+                clear.players.unwrap().upsert[0].clear_fields,
+                ["playerUuidSourceKind"]
+            );
+        }
     }
 
     #[test]
