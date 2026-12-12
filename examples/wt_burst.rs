@@ -337,7 +337,7 @@ async fn connect(server: &str, cert_sha: &str) -> Result<wtransport::Connection>
     let endpoint = wtransport::Endpoint::client(config)?;
     // 压缩套协商走 URL query(服务端 query 唯一权威;WT-Protocol 响应头
     // 回显仅前向兼容,请求头不参与决策)
-    let url = format!("https://{host}:{port}/web-map/wt?suite=zstd-dict");
+    let url = format!("https://{host}:{port}/?suite=zstd-dict");
     let connection = endpoint
         .connect(wtransport::endpoint::ConnectOptions::builder(&url))
         .await?;

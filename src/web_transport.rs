@@ -84,7 +84,8 @@ impl Sink<Bytes> for MpscSink {
     }
 }
 
-const WEB_TRANSPORT_PATH: &str = "/web-map/wt";
+const WEB_TRANSPORT_PATH: &str = "/";
+const LEGACY_WEB_TRANSPORT_PATH: &str = "/web-map/wt";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -135,7 +136,7 @@ async fn accept_session(
         Some((path, query)) => (path, query),
         None => (raw_target.as_str(), ""),
     };
-    if path != WEB_TRANSPORT_PATH {
+    if !matches!(path, WEB_TRANSPORT_PATH | LEGACY_WEB_TRANSPORT_PATH) {
         drop(request.not_found());
         anyhow::bail!("unexpected WebTransport path: {raw_target}");
     }

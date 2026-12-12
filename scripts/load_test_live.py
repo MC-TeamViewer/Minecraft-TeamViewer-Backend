@@ -410,7 +410,7 @@ class LoadRun:
         index: int | None = None,
     ) -> VirtualClient:
         socket = await websockets.connect(
-            f"{self.ws_url}/mc-client", max_size=16 * 1024 * 1024,
+            f"{self.ws_url}/", max_size=16 * 1024 * 1024,
             open_timeout=10, close_timeout=3, ping_interval=None,
             **self.connect_kwargs,
         )
@@ -437,7 +437,7 @@ class LoadRun:
 
     async def _connect_web(self, index: int) -> VirtualClient:
         socket = await websockets.connect(
-            f"{self.ws_url}/web-map/ws", max_size=16 * 1024 * 1024,
+            f"{self.ws_url}/", max_size=16 * 1024 * 1024,
             open_timeout=10, close_timeout=3, ping_interval=None,
             **self.connect_kwargs,
         )
@@ -487,7 +487,7 @@ class LoadRun:
         await external.socket.send(fixture_payload)
 
         probe = await websockets.connect(
-            f"{self.ws_url}/web-map/ws",
+            f"{self.ws_url}/",
             max_size=16 * 1024 * 1024,
             open_timeout=10,
             close_timeout=3,
@@ -559,7 +559,7 @@ class LoadRun:
 
         player_probe_id = f"load-{self.run_id}-fixture-player-probe"
         player_probe = await websockets.connect(
-            f"{self.ws_url}/mc-client",
+            f"{self.ws_url}/",
             max_size=16 * 1024 * 1024,
             open_timeout=10,
             close_timeout=3,

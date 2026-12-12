@@ -113,10 +113,12 @@ pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/health", get(health))
         .route("/snapshot", get(snapshot))
-        .route("/mc-client", get(player_ws))
-        .route("/playeresp", get(player_ws))
-        .route("/web-map/ws", get(web_map_ws))
-        .route("/adminws", get(web_map_ws))
+        .route("/", business_ws(None))
+        // Legacy 历史兼容入口：仅旧路径限制握手通道，新客户端统一使用 /。
+        .route("/mc-client", business_ws(Some(WireChannel::Player)))
+        .route("/playeresp", business_ws(Some(WireChannel::Player)))
+        .route("/web-map/ws", business_ws(Some(WireChannel::WebMap)))
+        .route("/adminws", business_ws(Some(WireChannel::WebMap)))
         .route("/admin/ws", get(reserved_admin_ws))
         .route("/admin", get(admin_index))
         .route("/admin/assets/{*path}", get(admin_asset))
@@ -194,40 +196,10 @@ async fn snapshot(
     }
 }
 
-async fn player_ws(
-    ws: IncomingUpgrade,
-    State(state): State<AppState>,
-    ConnectInfo(transport): ConnectInfo<TransportConnectInfo>,
-    headers: HeaderMap,
-) -> Response {
-    let remote_addr = effective_remote_addr(&headers, &transport);
-    upgrade_websocket(
-        ws,
-        state,
-        ConnectionKind::Player,
-        transport,
-        remote_addr,
-        &headers,
-    )
-    .await
-}
-
-async fn web_map_ws(
-    ws: IncomingUpgrade,
-    State(state): State<AppState>,
-    ConnectInfo(transport): ConnectInfo<TransportConnectInfo>,
-    headers: HeaderMap,
-) -> Response {
-    let remote_addr = effective_remote_addr(&headers, &transport);
-    upgrade_websocket(
-        ws,
-        state,
-        ConnectionKind::WebMap,
-        transport,
-        remote_addr,
-        &headers,
-    )
-    .await
+fn business_ws(legacy_channel: Option<WireChannel>) -> axum::routing::MethodRouter<AppState> {
+    get(move |ws, State(state), ConnectInfo(transport), headers| {
+        upgrade_websocket(ws, state, legacy_channel, transport, headers)
+    })
 }
 
 async fn reserved_admin_ws(
@@ -255,19 +227,19 @@ async fn reserved_admin_ws(
 async fn upgrade_websocket(
     ws: IncomingUpgrade,
     state: AppState,
-    route_kind: ConnectionKind,
+    legacy_channel: Option<WireChannel>,
     transport: TransportConnectInfo,
-    remote_addr: String,
-    headers: &HeaderMap,
+    headers: HeaderMap,
 ) -> Response {
+    let remote_addr = effective_remote_addr(&headers, &transport);
     // 压缩套协商:客户端提供 teamviewrelay 子协议 → 择优回显(zstd 选中时
     // 关闭 permessage-deflate,zstd 输出近高熵,叠加零收益纯烧 CPU);
     // 旧客户端无该子协议 → 维持原 permessage-deflate 协商路径,行为不变。
-    let suite = ws_suite_from_headers(headers);
+    let suite = ws_suite_from_headers(&headers);
     let trusted_peer = crate::proxy_ip::trusted_source_peer(
         &state.config.trusted_source_networks,
         transport.remote_addr.ip(),
-        headers,
+        &headers,
     );
     let options = match suite {
         Some(_) => websocket_options().without_compression(),
@@ -290,7 +262,7 @@ async fn upgrade_websocket(
                 // 桥接模式:WS 门桥把 socket 泵成稳定信道,会话层与
                 // WT/QUIC 门共享同一实现
                 if let Some(session) =
-                    ws_socket_bridge(socket, suite, route_kind, &transport, &state).await
+                    ws_socket_bridge(socket, suite, legacy_channel, &transport, &state).await
                 {
                     serve_web_map_session(session, state, remote_addr, trusted_peer).await;
                 }
@@ -324,13 +296,13 @@ fn websocket_options() -> Options {
 
 /// WS 门桥(桥接模式收编):把 yawc WebSocket 泵成稳定信道 `DoorSession`,
 /// 对上与 WT/QUIC 门桥交付同一形态,会话层由 `serve_web_map_session` 统一承载。
-/// 门差异封在本桥内:URL 路由通道前门(WS 有 path,不像无 path 门自识别)、
+/// 门差异封在本桥内:历史路径的握手通道限制、
 /// WS 关闭帧诊断、下行 zstd 压缩(消息级 flush)、Wire 层 TCP 字节计量。
 /// 返回 `None` = 握手被前门拒绝(关闭帧已发出,连接即弃)。
 async fn ws_socket_bridge(
     mut socket: HttpWebSocket,
     suite: Option<crate::compress::Suite>,
-    route_kind: ConnectionKind,
+    legacy_channel: Option<WireChannel>,
     transport: &TransportConnectInfo,
     state: &AppState,
 ) -> Option<crate::door::DoorSession> {
@@ -361,20 +333,26 @@ async fn ws_socket_bridge(
             return None;
         }
     };
-    let matches_route = matches!(
-        (&envelope.payload, route_kind),
-        (
-            Some(wire_envelope::Payload::PlayerHandshakeRequest(_)),
-            ConnectionKind::Player
-        ) | (
-            Some(wire_envelope::Payload::WebMapHandshakeRequest(_)),
-            ConnectionKind::WebMap
-        )
-    );
-    if !matches_route {
-        reject(&mut socket, channel_for(route_kind), "channel_mismatch").await;
+    let channel = match envelope.payload {
+        Some(wire_envelope::Payload::PlayerHandshakeRequest(_)) => Some(WireChannel::Player),
+        Some(wire_envelope::Payload::WebMapHandshakeRequest(_)) => Some(WireChannel::WebMap),
+        _ => None,
+    };
+    if let Some(expected) = legacy_channel
+        && channel != Some(expected)
+    {
+        reject(&mut socket, expected, "channel_mismatch").await;
         return None;
     }
+    let Some(channel) = channel else {
+        let _ = socket
+            .send(Frame::close(
+                yawc::close::CloseCode::Policy,
+                "handshake_required",
+            ))
+            .await;
+        return None;
+    };
 
     // 下行 zstd 压缩器:消息级 flush 块,跨消息共享压缩上下文。zstd 套语义
     // 为单向:仅下行(服务端→客户端)压缩,上行恒为 plain 消息。
@@ -420,8 +398,8 @@ async fn ws_socket_bridge(
     // 出站泵是本门会话的"心跳":它退出(压缩失败/写出失败/socket 死亡)时
     // abort 入站泵,会话随之拆除——与 QUIC/WT 门桥的 reader.abort() 同构。
     // Wire 层(TCP 字节)计量随泵起止采样,退场时落最终增量。
-    let traffic_channel = match route_kind {
-        ConnectionKind::WebMap => TrafficChannel::WebMap,
+    let traffic_channel = match channel {
+        WireChannel::WebMap => TrafficChannel::WebMap,
         _ => TrafficChannel::Player,
     };
     let wire = transport.wire.clone();
@@ -558,7 +536,7 @@ pub(crate) async fn serve_web_map_session(
         unreliable_channels_accepted,
         downlink_channels_accepted,
     ) = match envelope.payload {
-        // 无 path 的门(WT/QUIC)靠首个握手的载荷类型自识别 Player/WebMap 通道
+        // WS、WT 和 QUIC 统一按握手载荷识别通道。
         Some(wire_envelope::Payload::PlayerHandshakeRequest(handshake)) => {
             if handshake.submit_player_id.is_empty() {
                 door_reject(
@@ -1761,13 +1739,6 @@ fn normalize_room(room: Option<&str>) -> String {
         .filter(|room| !room.is_empty())
         .unwrap_or("default")
         .to_owned()
-}
-
-fn channel_for(kind: ConnectionKind) -> WireChannel {
-    match kind {
-        ConnectionKind::WebMap => WireChannel::WebMap,
-        _ => WireChannel::Player,
-    }
 }
 
 fn tab_capabilities(config: &RuntimeConfig) -> TabHistoryCapabilities {

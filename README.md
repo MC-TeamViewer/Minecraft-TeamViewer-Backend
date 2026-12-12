@@ -34,13 +34,14 @@ curl --fail http://127.0.0.1:8765/health
 
 默认端点：
 
-- `ws://127.0.0.1:8765/mc-client`：Minecraft 客户端
-- `ws://127.0.0.1:8765/web-map/ws`：网页地图
+- `ws://127.0.0.1:8765/`：Minecraft 客户端、网页地图和外部数据源共用入口
 - `http://127.0.0.1:8765/admin`：管理页面
 - `http://127.0.0.1:8765/health`：健康检查
 - `http://127.0.0.1:8765/snapshot`：状态快照
 
-`/playeresp` 和 `/adminws` 仅作为旧客户端兼容入口保留。
+标准业务入口为 `/`，使用已有 Protobuf 首帧握手识别身份，无额外探测或重定向。新增能力通过握手协商，不增加角色专属路径。
+历史兼容（Legacy）：WS `/mc-client`、`/playeresp` 仅接受 Player 握手，`/web-map/ws`、`/adminws` 仅接受 WebMap 握手；
+WT 保留 `/web-map/wt`。请先升级后端，再切换客户端。管理接口保持独立。
 
 ## 协议兼容矩阵
 
@@ -216,8 +217,9 @@ SNI 未命中任意证书时回退到默认证书并记录 warn 日志。
 热轮换按证书独立进行：单张文件读取或解析失败只影响该张（保留旧证书，其余正常轮换）；新证书
 有效期落入 `renewWindowSec` 内则拒绝替换并保持旧证书，下个轮询周期复查。
 
-浏览器入口为 `https://host:8766/web-map/wt`。WS 路径保持不变；Java mod 第一版继续使用
-WebSocket。证书更新成功只影响新 QUIC 连接，已有连接保留旧 TLS 配置并按客户端重连收敛。
+网页与 Java Mod 均可填写 `https://host:8766`。共用 443 端口时，TCP 443 将根路径的 WS Upgrade
+转发给 WS 服务，UDP 443 直通 WT 监听器；普通 HTTP/3 服务不一定支持 WebTransport。
+证书更新成功只影响新 QUIC 连接，已有连接保留旧 TLS 配置并按客户端重连收敛。
 
 ### 裸 QUIC 门（Java mod 直连）
 

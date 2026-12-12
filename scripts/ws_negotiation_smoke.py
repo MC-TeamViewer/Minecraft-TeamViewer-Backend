@@ -21,6 +21,7 @@ import os
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.parse import urlsplit
 
 import websockets
 import zstandard
@@ -42,7 +43,7 @@ if _status != 0:
 sys.path.insert(0, _PROTO_BUILD.name)
 from teamviewer.v1 import teamviewer_pb2  # noqa: E402
 
-WS_URL = os.environ.get("TEAMVIEWER_WS_URL", "ws://127.0.0.1:8765/web-map/ws")
+WS_URL = os.environ.get("TEAMVIEWER_WS_URL", "ws://127.0.0.1:8765/")
 ROOM = "smoke-negotiation-v1"
 SUB_ZSTD = "teamviewrelay.zstd.v1"
 SUB_PLAIN = "teamviewrelay.plain.v1"
@@ -162,12 +163,40 @@ async def case_e_client_side_garbage_rejected() -> None:
     raise AssertionError("垃圾压缩块必须让持久解压器报错")
 
 
+async def case_root_and_legacy_routes() -> None:
+    url = urlsplit(WS_URL)
+    if url.path not in ('', '/'):
+        return  # A custom proxy route need not expose legacy aliases.
+    player = teamviewer_pb2.WireEnvelope(channel=teamviewer_pb2.WIRE_CHANNEL_PLAYER)
+    request = player.player_handshake_request
+    request.network_protocol_version = '0.9.2'
+    request.minimum_compatible_network_protocol_version = '0.6.1'
+    request.submit_player_id = 'smoke-player'
+    request.room_code = ROOM
+    for path in ('/', '/mc-client', '/playeresp', '/web-map/ws', '/adminws'):
+        for is_player in (True, False):
+            async with websockets.connect(url._replace(path=path).geturl()) as ws:
+                await ws.send(player.SerializeToString() if is_player else web_handshake())
+                ack = (await recv_envelope(ws, None)).handshake_ack
+                allowed = path == '/' or is_player == (path in ('/mc-client', '/playeresp'))
+                assert ack.ready == allowed, (path, ack)
+                if not allowed:
+                    assert ack.reject_reason == 'channel_mismatch', (path, ack)
+    request.client_role = teamviewer_pb2.CLIENT_ROLE_EXTERNAL_SOURCE
+    async with websockets.connect(WS_URL) as ws:
+        await ws.send(player.SerializeToString())
+        ack = (await recv_envelope(ws, None)).handshake_ack
+        assert ack.ready and ack.accepted_client_role == request.client_role, ack
+    print('WS root + Legacy: PASS')
+
+
 async def main() -> None:
     await case_a_plain_no_negotiation()
     await case_b_deflate_only()
     await case_c_zstd_negotiated()
     await case_d_plain_subprotocol()
     await case_e_client_side_garbage_rejected()
+    await case_root_and_legacy_routes()
     print("WS 门协商矩阵全部通过")
 
 
