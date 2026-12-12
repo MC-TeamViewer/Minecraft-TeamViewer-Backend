@@ -104,7 +104,13 @@ async fn accept_connection(
     state: crate::web::AppState,
 ) -> anyhow::Result<()> {
     let connection = incoming.await.context("QUIC handshake failed")?;
-    let remote_addr = connection.remote_address().to_string();
+    let remote = connection.remote_address();
+    let trusted_peer = crate::proxy_ip::trusted_source_peer(
+        &state.config.trusted_source_networks,
+        remote.ip(),
+        &Default::default(),
+    );
+    let remote_addr = remote.to_string();
     let alpn = negotiated_alpn(&connection);
     let suite = crate::compress::Suite::from_alpn(alpn.as_deref().unwrap_or_default())
         .ok_or_else(|| anyhow::anyhow!("QUIC connection without a teamviewrelay ALPN"))?;
@@ -120,7 +126,7 @@ async fn accept_connection(
         let hub_id = state.bulk_hub.register(bulk_tx).await;
         debug!(connection_id = %hub_id, "QUIC session registered for bulk push");
     }
-    web::serve_web_map_session(session, state, remote_addr).await;
+    web::serve_web_map_session(session, state, remote_addr, trusted_peer).await;
     Ok(())
 }
 

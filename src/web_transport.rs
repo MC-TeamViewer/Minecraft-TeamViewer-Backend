@@ -152,6 +152,11 @@ async fn accept_session(
     let connection = request
         .accept_with_headers([("wt-protocol", suite.wt_protocol_value())])
         .await?;
+    let trusted_peer = crate::proxy_ip::trusted_source_peer(
+        &state.config.trusted_source_networks,
+        remote_addr.ip(),
+        &Default::default(),
+    );
     let remote_addr = remote_addr.to_string();
     info!(
         %remote_addr,
@@ -171,7 +176,7 @@ async fn accept_session(
         let hub_id = state.bulk_hub.register(bulk_tx).await;
         debug!(connection_id = %hub_id, "WebTransport session registered for bulk push");
     }
-    web::serve_web_map_session(session, state, remote_addr).await;
+    web::serve_web_map_session(session, state, remote_addr, trusted_peer).await;
     Ok(())
 }
 

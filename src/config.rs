@@ -6,6 +6,7 @@ const STATE_CONFIG: &str = include_str!("../config/server_state_config.toml");
 
 #[derive(Clone, Debug)]
 pub struct RuntimeConfig {
+    pub trusted_source_networks: Vec<ipnet::IpNet>,
     pub player_timeout_sec: u64,
     pub entity_timeout_sec: u64,
     pub waypoint_timeout_sec: u64,
@@ -449,6 +450,7 @@ impl RuntimeConfig {
             refresh_lead_sec: parsed.refresh_request.lead_sec.clamp(0.1, 30.0),
             refresh_max_items: parsed.refresh_request.max_items_per_scope.clamp(1, 500),
             digest_interval_sec: parsed.protocol.digest_interval_sec.clamp(1, 120),
+            trusted_source_networks: crate::proxy_ip::trusted_source_networks(),
             movement_refresh_sec: env_string("TEAMVIEWER_MOVEMENT_REFRESH_SEC")
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(parsed.protocol.movement_refresh_sec)

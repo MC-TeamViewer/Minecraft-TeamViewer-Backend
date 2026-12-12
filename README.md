@@ -44,26 +44,27 @@ curl --fail http://127.0.0.1:8765/health
 
 ## 协议兼容矩阵
 
-服务端当前协议为 `0.9.1`，最低支持 `0.6.1`。握手要求客户端和服务端声明的
+服务端当前协议为 `0.9.2`，最低支持 `0.6.1`。握手要求客户端和服务端声明的
 `[minimum_compatible_network_protocol_version, network_protocol_version]` 区间相交；实际功能按双方都支持的最高版本选择。
 
 兼容策略集中在 `src/protocol_compat.rs`，领域状态始终使用当前模型，只有连接边界上的 handshake、snapshot、patch、digest
 和入站报告会经过 profile 投影。管理后台会显示每个在线连接的 epoch 和命中的规则。
 
-低于 `0.9.1` 的连接均命中 `omit_uuid_source`：保留玩家 UUID，在计算补丁和摘要前移除 UUID 来源。该规则已计入下表。PRTS 位置源要求后端支持 `0.9.1`，离线推导的 UUID 不作为已核实的身份。
+低于 `0.9.2` 的连接通过 `omit_relation_override` 移除位置关系覆盖。低于 `0.9.1` 的连接还命中 `omit_uuid_source`：保留玩家 UUID，在计算补丁和摘要前移除 UUID 来源。离线推导的 UUID 不作为已核实的身份。
 
 | 客户端 epoch | 活跃兼容规则数 | 主要适配 |
 | --- | ---: | --- |
-| `0.6.1` | 8 | 移除 battle mode、角色、last seen、位置来源和 Tab History；clear-fields 回退；legacy digest |
-| `0.6.2` | 7 | 角色、last seen、位置来源、clear-fields、Tab History、legacy digest |
-| `0.6.3` | 6 | last seen、位置来源、clear-fields、Tab History、legacy digest |
-| `0.6.4` | 5 | 位置来源、clear-fields、Tab History、legacy digest |
-| `0.6.5` | 3 | Tab History、legacy digest |
-| `0.7.0` | 2 | legacy battle chunk digest |
-| `0.7.1` | 1 | 保留实时状态、Tab 历史，不开放关系查询 |
-| `0.8.0` | 1 | 支持外部目录和关系查询 |
-| `0.8.1` 至 `0.9.0` | 1 | 省略 UUID 来源 |
-| `0.9.1` | 0 | 在线、离线及目录记录支持 UUID 来源 |
+| `0.6.1` | 9 | 移除 battle mode、角色、last seen、位置来源和 Tab History；clear-fields 回退；legacy digest |
+| `0.6.2` | 8 | 角色、last seen、位置来源、clear-fields、Tab History、legacy digest |
+| `0.6.3` | 7 | last seen、位置来源、clear-fields、Tab History、legacy digest |
+| `0.6.4` | 6 | 位置来源、clear-fields、Tab History、legacy digest |
+| `0.6.5` | 4 | Tab History、legacy digest |
+| `0.7.0` | 3 | legacy battle chunk digest |
+| `0.7.1` | 2 | 保留实时状态、Tab 历史，不开放关系查询 |
+| `0.8.0` | 2 | 支持外部目录和关系查询 |
+| `0.8.1` 至 `0.9.0` | 2 | 省略 UUID 来源 |
+| `0.9.1` | 1 | 在线、离线及目录记录支持 UUID 来源 |
+| `0.9.2` | 0 | 可信外部源可指定位置显示为敌军 |
 
 以后升级协议时，必须同时：新增或更新 epoch 能力、为真实投影登记稳定规则 ID、补边界与摘要向量测试，并确认管理后台能枚举新规则。
 提高最低兼容版本时，应在同一提交中删除已不可触发的 epoch、规则和测试。
@@ -139,6 +140,7 @@ RUSTFLAGS="-C force-frame-pointers=yes" \
 | `TEAMVIEWER_QUIC_RENEW_WINDOW_SEC` | `604800` | 到期提前拒绝窗口 |
 | `TEAMVIEWER_TRUST_PROXY_HEADERS` | `false` | 是否读取可信反代转发的真实 IP |
 | `TEAMVIEWER_TRUSTED_PROXY_CIDRS` | 本机与 Docker 私网段 | 可被信任的直连反代地址段 |
+| `TEAMVIEWER_TRUSTED_SOURCE_CIDRS` | 回环和自动识别的 Docker 网段 | 可指定敌对显示的直连外部源 IP/CIDR，逗号分隔 |
 | `RUST_LOG` | `info` | Rust 日志过滤规则 |
 | `TZ` | 系统时区 | 管理统计使用的时区 |
 
@@ -153,6 +155,8 @@ profile 会显著增加常驻符号缓存并短暂干扰业务吞吐；诊断长
 收集完成后手动触发。
 
 ## 反向代理与真实 IP
+
+位置覆盖只接受 `EXTERNAL_SOURCE` 的 `HOSTILE`，普通位置转发不受授权影响。始终信任 `127.0.0.1`、`::1`。未配置时从 Linux 路由表识别 Docker 直连 IPv4 私网；非空配置（如 `172.19.0.4,192.0.2.20/32`）替代自动网段，重启生效。共享网络应指定精确 IP，避免信任无关容器。WebSocket 带转发头时不授权；反代必须写入转发头，否则后端无法区分反代和直连来源。
 
 启用可信代理头时，后端只会在 TCP 直连来源属于 `TEAMVIEWER_TRUSTED_PROXY_CIDRS` 时读取代理头，并按以下优先级选择第一个合法 IP：
 

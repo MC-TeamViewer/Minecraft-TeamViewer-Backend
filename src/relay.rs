@@ -2840,6 +2840,7 @@ impl Relay {
                         "sourceId":source_id,
                         "playerUuid":if data.player_uuid.is_empty() { id } else { &data.player_uuid },
                         "playerUuidSourceKind":data.player_uuid_source_kind,
+                        "relationOverride":data.relation_override,
                         "playerName":data.player_name,
                         "x":data.x,"y":data.y,"z":data.z,"dimension":data.dimension,
                         "lastSeenAtUtcMs":data.last_seen_at_utc_ms,
@@ -3367,6 +3368,7 @@ fn strip_player_positions(patch: &mut Patch, delivered: &SnapshotFull) {
                 &new.player_uuid_source_kind,
                 &old.player_uuid_source_kind,
             ),
+            relation_override: changed_field(&new.relation_override, &old.relation_override),
             health: changed_field(&new.health, &old.health),
             max_health: changed_field(&new.max_health, &old.max_health),
             armor: changed_field(&new.armor, &old.armor),
@@ -3604,12 +3606,18 @@ fn waypoint_upsert(id: &str, value: &WaypointData, old: Option<&WaypointData>) -
 fn last_seen_upsert(
     id: &str,
     value: &LastSeenPlayerData,
-    _old: Option<&LastSeenPlayerData>,
+    old: Option<&LastSeenPlayerData>,
 ) -> LastSeenPlayerUpsert {
     LastSeenPlayerUpsert {
         id: id.to_owned(),
         data: Some(value.clone()),
-        clear_fields: Vec::new(),
+        clear_fields: if value.relation_override.is_none()
+            && old.is_some_and(|v| v.relation_override.is_some())
+        {
+            vec!["relationOverride".to_owned()]
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -3625,6 +3633,7 @@ fn player_delta(value: &PlayerData) -> PlayerDelta {
         player_name: value.player_name.clone(),
         player_uuid: value.player_uuid.clone(),
         player_uuid_source_kind: value.player_uuid_source_kind,
+        relation_override: value.relation_override,
         health: value.health,
         max_health: value.max_health,
         armor: value.armor,
@@ -3787,6 +3796,9 @@ fn apply_player_delta(value: &mut PlayerData, delta: PlayerDelta) {
     }
     if let Some(v) = delta.player_uuid_source_kind {
         value.player_uuid_source_kind = Some(v);
+    }
+    if let Some(v) = delta.relation_override {
+        value.relation_override = Some(v);
     }
     if let Some(v) = delta.health {
         value.health = Some(v);
@@ -4121,6 +4133,7 @@ fn clear_player_fields(value: &mut PlayerData, fields: &[String]) {
             "playerName" => value.player_name = None,
             "playerUuid" | "playerUUID" => value.player_uuid = None,
             "playerUuidSourceKind" => value.player_uuid_source_kind = None,
+            "relationOverride" => value.relation_override = None,
             "health" => value.health = None,
             "maxHealth" => value.max_health = None,
             "armor" => value.armor = None,
@@ -4192,6 +4205,7 @@ fn player_cleared_fields(old: &PlayerData, new: &PlayerData) -> Vec<String> {
     cleared!(player_name, "playerName");
     cleared!(player_uuid, "playerUUID");
     cleared!(player_uuid_source_kind, "playerUuidSourceKind");
+    cleared!(relation_override, "relationOverride");
     cleared!(health, "health");
     cleared!(max_health, "maxHealth");
     cleared!(armor, "armor");
@@ -4306,7 +4320,7 @@ fn player_json_map(players: &HashMap<String, PlayerData>) -> Value {
     Value::Object(players.iter().map(|(id, player)| {
         (id.clone(), json!({"x": player.x, "y": player.y, "z": player.z, "dimension": player.dimension,
             "playerName": player.player_name, "playerUUID": player.player_uuid,
-            "playerUuidSourceKind":player.player_uuid_source_kind}))
+            "playerUuidSourceKind":player.player_uuid_source_kind, "relationOverride":player.relation_override}))
     }).collect())
 }
 
@@ -4575,6 +4589,7 @@ fn player_json(player: &PlayerData) -> Value {
         "positionSourceDisplayName":player.position_source_display_name,
         "positionResolution":player.position_resolution,
         "playerUuidSourceKind":uuid_source_name(player.player_uuid_source_kind),
+        "relationOverride":player.relation_override,
     }))
 }
 
@@ -4629,6 +4644,7 @@ fn last_seen_json(player: &LastSeenPlayerData) -> Value {
         "playerName":player.player_name,"playerUUID":player.player_uuid,
         "lastSeenAtUtcMs":player.last_seen_at_utc_ms,
         "playerUuidSourceKind":uuid_source_name(player.player_uuid_source_kind),
+        "relationOverride":player.relation_override,
         "positionObservedAtUtcMs":player.position_observed_at_utc_ms,
         "offlineDetectedAtUtcMs":player.offline_detected_at_utc_ms,
     }))
@@ -5027,6 +5043,42 @@ mod tests {
         let players = patch.players.expect("players");
         assert_eq!(players.upsert.len(), 1);
         assert_eq!(players.delete, vec!["deleted"]);
+    }
+
+    #[test]
+    fn relation_override_is_reliable_and_clears_when_source_changes() {
+        let mut plain = SnapshotFull::default();
+        add_player(&mut plain.players, "p", "Steve", 1.0, 20.0);
+        plain.last_seen_players.entry("offline".into()).or_default();
+        let mut marked = plain.clone();
+        marked.players.get_mut("p").unwrap().relation_override = Some(3);
+        marked
+            .last_seen_players
+            .get_mut("offline")
+            .unwrap()
+            .relation_override = Some(3);
+        let legacy = project_snapshot(protocol_profile("0.9.1"), Arc::new(marked.clone()));
+        assert!(build_patch(&plain, &legacy).is_none());
+        let mut patch = build_patch(&plain, &marked).unwrap();
+        strip_player_positions(&mut patch, &plain);
+        assert_eq!(
+            patch.players.unwrap().upsert[0]
+                .data
+                .as_ref()
+                .unwrap()
+                .relation_override,
+            Some(3)
+        );
+        let mut clear = build_patch(&marked, &plain).unwrap();
+        strip_player_positions(&mut clear, &marked);
+        assert_eq!(
+            clear.players.unwrap().upsert[0].clear_fields,
+            ["relationOverride"]
+        );
+        assert_eq!(
+            clear.last_seen_players.unwrap().upsert[0].clear_fields,
+            ["relationOverride"]
+        );
     }
 
     #[test]

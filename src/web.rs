@@ -87,7 +87,7 @@ impl Stream for WebMapFrameStream {
 const PROGRAM_VERSION: &str = concat!(
     "team-view-relay-rust-v",
     env!("CARGO_PKG_VERSION"),
-    "-proto0.9.1"
+    "-proto0.9.2"
 );
 
 #[derive(Clone)]
@@ -264,6 +264,11 @@ async fn upgrade_websocket(
     // 关闭 permessage-deflate,zstd 输出近高熵,叠加零收益纯烧 CPU);
     // 旧客户端无该子协议 → 维持原 permessage-deflate 协商路径,行为不变。
     let suite = ws_suite_from_headers(headers);
+    let trusted_peer = crate::proxy_ip::trusted_source_peer(
+        &state.config.trusted_source_networks,
+        transport.remote_addr.ip(),
+        headers,
+    );
     let options = match suite {
         Some(_) => websocket_options().without_compression(),
         None => websocket_options(),
@@ -287,7 +292,7 @@ async fn upgrade_websocket(
                 if let Some(session) =
                     ws_socket_bridge(socket, suite, route_kind, &transport, &state).await
                 {
-                    serve_web_map_session(session, state, remote_addr).await;
+                    serve_web_map_session(session, state, remote_addr, trusted_peer).await;
                 }
                 transport.wire.deactivate();
             }
@@ -509,6 +514,7 @@ pub(crate) async fn serve_web_map_session(
     session: crate::door::DoorSession,
     state: AppState,
     remote_addr: String,
+    trusted_peer: bool,
 ) {
     // 稳定信道解构(桥接模式):上层只依赖 DoorSession,门差异封在桥内
     let crate::door::DoorSession {
@@ -813,6 +819,7 @@ pub(crate) async fn serve_web_map_session(
         },
     ));
     let reader_id = id.clone();
+    let trusted_external = trusted_peer && kind == ConnectionKind::ExternalSource;
     let mut reader = tokio::spawn(door_reader_loop(
         first,
         socket,
@@ -830,6 +837,7 @@ pub(crate) async fn serve_web_map_session(
             traffic_channel,
             profile,
             complete_online_roster,
+            trusted_external,
         },
     ));
 
@@ -848,7 +856,7 @@ pub(crate) async fn serve_web_map_session(
                     if report.submit_player_id != id {
                         continue;
                     }
-                    sanitize_player_report(profile, &mut report);
+                    sanitize_player_report(profile, trusted_external, &mut report);
                     if events
                         .send(RelayEvent::PlayerReport {
                             id: id.clone(),
@@ -1088,7 +1096,7 @@ async fn handle_envelope(envelope: WireEnvelope, context: &mut ReaderContext) ->
         Some(wire_envelope::Payload::PlayerReportBundle(mut report))
             if report.submit_player_id == id =>
         {
-            sanitize_player_report(*profile, &mut report);
+            sanitize_player_report(*profile, context.trusted_external, &mut report);
             if *kind == ConnectionKind::ExternalSource
                 && *complete_online_roster
                 && let Some(status) = &report.external_source_status
@@ -1440,6 +1448,7 @@ struct ReaderContext {
     traffic_channel: TrafficChannel,
     profile: ProtocolProfile,
     complete_online_roster: bool,
+    trusted_external: bool,
 }
 
 async fn send_tab_sync(
@@ -2187,6 +2196,7 @@ mod tests {
             },
             state,
             "test-remote".to_owned(),
+            false,
         ));
 
         let handshake = PlayerHandshakeRequest {
@@ -2216,7 +2226,7 @@ mod tests {
             panic!("expected handshake ack");
         };
         assert!(ack.ready);
-        assert_eq!(ack.network_protocol_version, "0.9.1");
+        assert_eq!(ack.network_protocol_version, "0.9.2");
         assert_eq!(ack.room_code, "door-room");
         assert_eq!(ack.accepted_client_role, Some(ClientRole::Player as i32));
         // 声明回执:本测试 DoorSession 无 datagram 通道(None)→ 不启用
@@ -2286,6 +2296,7 @@ mod tests {
             },
             state,
             "test-remote".to_owned(),
+            false,
         ));
 
         let handshake = PlayerHandshakeRequest {
@@ -2430,6 +2441,7 @@ mod tests {
             },
             state,
             "test-remote".to_owned(),
+            false,
         ));
 
         let handshake = PlayerHandshakeRequest {

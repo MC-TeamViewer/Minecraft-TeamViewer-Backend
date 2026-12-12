@@ -5,7 +5,7 @@ use crate::proto::teamviewer::v1::{
 };
 use serde_json::{Map, Value, json};
 
-pub const CURRENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 9, 1);
+pub const CURRENT_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 9, 2);
 pub const MINIMUM_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(0, 6, 1);
 
 /// 客户端声明可消费的不可靠 datagram 通道集合(按协议版本归一):
@@ -89,10 +89,11 @@ pub enum ProtocolEpoch {
     V0_8_0,
     V0_8_1,
     V0_9_1,
+    V0_9_2,
 }
 
 impl ProtocolEpoch {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::V0_6_1,
         Self::V0_6_2,
         Self::V0_6_3,
@@ -103,6 +104,7 @@ impl ProtocolEpoch {
         Self::V0_8_0,
         Self::V0_8_1,
         Self::V0_9_1,
+        Self::V0_9_2,
     ];
 
     pub const fn version(self) -> ProtocolVersion {
@@ -117,6 +119,7 @@ impl ProtocolEpoch {
             Self::V0_8_0 => ProtocolVersion::new(0, 8, 0),
             Self::V0_8_1 => ProtocolVersion::new(0, 8, 1),
             Self::V0_9_1 => ProtocolVersion::new(0, 9, 1),
+            Self::V0_9_2 => ProtocolVersion::new(0, 9, 2),
         }
     }
 
@@ -145,10 +148,11 @@ pub enum CompatibilityRuleId {
     DisableTabHistory,
     LegacyBattleChunkDigest,
     OmitUuidSource,
+    OmitRelationOverride,
 }
 
 impl CompatibilityRuleId {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::OmitBattleChunkMode,
         Self::DefaultPlayerRole,
         Self::OmitLastSeenPlayers,
@@ -157,6 +161,7 @@ impl CompatibilityRuleId {
         Self::DisableTabHistory,
         Self::LegacyBattleChunkDigest,
         Self::OmitUuidSource,
+        Self::OmitRelationOverride,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -169,6 +174,7 @@ impl CompatibilityRuleId {
             Self::DisableTabHistory => "disable_tab_history",
             Self::LegacyBattleChunkDigest => "legacy_battle_chunk_digest",
             Self::OmitUuidSource => "omit_uuid_source",
+            Self::OmitRelationOverride => "omit_relation_override",
         }
     }
 
@@ -183,6 +189,7 @@ impl CompatibilityRuleId {
             Self::DisableTabHistory => ProtocolVersion::new(0, 7, 0),
             Self::LegacyBattleChunkDigest => ProtocolVersion::new(0, 7, 1),
             Self::OmitUuidSource => ProtocolEpoch::V0_9_1.version(),
+            Self::OmitRelationOverride => ProtocolEpoch::V0_9_2.version(),
         }
     }
 
@@ -196,6 +203,7 @@ impl CompatibilityRuleId {
             Self::DisableTabHistory => "不声明、接收或持久化 Tab 历史能力",
             Self::LegacyBattleChunkDigest => "使用旧版 keyed 战区摘要合同",
             Self::OmitUuidSource => "移除玩家 UUID 来源",
+            Self::OmitRelationOverride => "移除位置关系覆盖",
         }
     }
 
@@ -310,6 +318,10 @@ impl ProtocolProfile {
     pub fn supports_uuid_source(self) -> bool {
         self.negotiated >= ProtocolEpoch::V0_9_1.version()
     }
+
+    pub fn supports_relation_override(self) -> bool {
+        self.negotiated >= ProtocolEpoch::V0_9_2.version()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -333,7 +345,8 @@ pub fn project_snapshot(
     profile: ProtocolProfile,
     snapshot: Arc<SnapshotFull>,
 ) -> Arc<SnapshotFull> {
-    let needs_projection = !profile.supports_uuid_source()
+    let needs_projection = !profile.supports_relation_override()
+        || !profile.supports_uuid_source()
         || !profile.supports_battle_chunk_mode()
         || !profile.supports_last_seen_players()
         || !profile.supports_player_source_metadata()
@@ -352,6 +365,14 @@ pub fn project_snapshot(
     }
     if !profile.supports_last_seen_players() {
         projected.last_seen_players.clear();
+    }
+    if !profile.supports_relation_override() {
+        for player in projected.players.values_mut() {
+            player.relation_override = None;
+        }
+        for player in projected.last_seen_players.values_mut() {
+            player.relation_override = None;
+        }
     }
     if !profile.supports_uuid_source() {
         for player in projected.players.values_mut() {
@@ -387,7 +408,39 @@ pub fn project_snapshot(
     Arc::new(projected)
 }
 
-pub fn sanitize_player_report(profile: ProtocolProfile, report: &mut PlayerReportBundle) {
+pub fn sanitize_player_report(
+    profile: ProtocolProfile,
+    trusted_external: bool,
+    report: &mut PlayerReportBundle,
+) {
+    let allowed = trusted_external && profile.supports_relation_override();
+    let sanitize = |value: &mut Option<i32>| {
+        if !allowed
+            || *value != Some(crate::proto::teamviewer::v1::PlayerRelationKind::Hostile as i32)
+        {
+            *value = None;
+        }
+    };
+    if let Some(full) = &mut report.players_replace {
+        for p in full.players.values_mut() {
+            sanitize(&mut p.relation_override);
+        }
+    }
+    if let Some(patch) = &mut report.players_patch {
+        for p in patch.upsert.iter_mut().filter_map(|u| u.data.as_mut()) {
+            sanitize(&mut p.relation_override);
+        }
+    }
+    if let Some(full) = &mut report.last_seen_players_replace {
+        for p in full.players.values_mut() {
+            sanitize(&mut p.relation_override);
+        }
+    }
+    if let Some(patch) = &mut report.last_seen_players_patch {
+        for p in patch.upsert.iter_mut().filter_map(|u| u.data.as_mut()) {
+            sanitize(&mut p.relation_override);
+        }
+    }
     if !profile.supports_battle_chunk_mode()
         && let Some(observation) = &mut report.battle_map_observation
     {
@@ -673,19 +726,20 @@ mod tests {
     #[test]
     fn epoch_rule_matrix_is_explicit() {
         for (version, epoch, count) in [
-            ("0.6.1", ProtocolEpoch::V0_6_1, 8),
-            ("0.6.2", ProtocolEpoch::V0_6_2, 7),
-            ("0.6.3", ProtocolEpoch::V0_6_3, 6),
-            ("0.6.4", ProtocolEpoch::V0_6_4, 5),
-            ("0.6.5", ProtocolEpoch::V0_6_5, 3),
-            ("0.7.0", ProtocolEpoch::V0_7_0, 2),
-            ("0.7.1", ProtocolEpoch::V0_7_1, 1),
-            ("0.8.0", ProtocolEpoch::V0_8_0, 1),
-            ("0.8.1", ProtocolEpoch::V0_8_1, 1),
+            ("0.6.1", ProtocolEpoch::V0_6_1, 9),
+            ("0.6.2", ProtocolEpoch::V0_6_2, 8),
+            ("0.6.3", ProtocolEpoch::V0_6_3, 7),
+            ("0.6.4", ProtocolEpoch::V0_6_4, 6),
+            ("0.6.5", ProtocolEpoch::V0_6_5, 4),
+            ("0.7.0", ProtocolEpoch::V0_7_0, 3),
+            ("0.7.1", ProtocolEpoch::V0_7_1, 2),
+            ("0.8.0", ProtocolEpoch::V0_8_0, 2),
+            ("0.8.1", ProtocolEpoch::V0_8_1, 2),
             // 0.9.0 纯增量(仅握手能力位),尚无投影规则;未设独立 epoch,
             // 投影层面按 0.8.1 处理
-            ("0.9.0", ProtocolEpoch::V0_8_1, 1),
-            ("0.9.1", ProtocolEpoch::V0_9_1, 0),
+            ("0.9.0", ProtocolEpoch::V0_8_1, 2),
+            ("0.9.1", ProtocolEpoch::V0_9_1, 1),
+            ("0.9.2", ProtocolEpoch::V0_9_2, 0),
         ] {
             let profile = ProtocolProfile::negotiate(version, "0.6.1").expect("supported");
             assert_eq!(profile.epoch(), epoch);
@@ -763,12 +817,12 @@ mod tests {
             {"protocolVersion":"0.7.1", "connected":true},
             {"protocolVersion":"0.6.1", "connected":false}
         ]));
-        assert_eq!(overview.summary["registeredRuleCount"], 8);
+        assert_eq!(overview.summary["registeredRuleCount"], 9);
         assert_eq!(overview.summary["compatibilityConnectionCount"], 2);
-        assert_eq!(overview.summary["activeRuleBindingCount"], 6);
-        assert_eq!(overview.connection_details[0]["compatibilityRuleCount"], 5);
-        assert_eq!(overview.connection_details[1]["compatibilityRuleCount"], 1);
-        assert_eq!(overview.connection_details[2]["compatibilityRuleCount"], 8);
+        assert_eq!(overview.summary["activeRuleBindingCount"], 8);
+        assert_eq!(overview.connection_details[0]["compatibilityRuleCount"], 6);
+        assert_eq!(overview.connection_details[1]["compatibilityRuleCount"], 2);
+        assert_eq!(overview.connection_details[2]["compatibilityRuleCount"], 9);
     }
 
     #[test]
@@ -797,6 +851,85 @@ mod tests {
     }
 
     #[test]
+    fn only_trusted_current_sources_can_override_display_as_hostile() {
+        use crate::proto::teamviewer::v1::{LastSeenPlayerData, PlayerDelta, PlayersReplace};
+        for (version, trusted, kind, expected) in [
+            ("0.9.2", true, 3, Some(3)),
+            ("0.9.2", false, 3, None),
+            ("0.9.1", true, 3, None),
+            ("0.9.2", true, 1, None),
+            ("0.9.2", true, 99, None),
+        ] {
+            let relation_override = Some(kind);
+            let offline = LastSeenPlayerData {
+                relation_override,
+                ..Default::default()
+            };
+            let mut report = PlayerReportBundle {
+                players_replace: Some(PlayersReplace {
+                    players: HashMap::from([(
+                        "p".into(),
+                        PlayerData {
+                            x: 7.0,
+                            relation_override,
+                            ..Default::default()
+                        },
+                    )]),
+                }),
+                players_patch: Some(PlayerPatchScope {
+                    upsert: vec![PlayerUpsert {
+                        data: Some(PlayerDelta {
+                            relation_override,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                last_seen_players_replace: Some(LastSeenPlayersReplace {
+                    players: HashMap::from([("q".into(), offline.clone())]),
+                }),
+                last_seen_players_patch: Some(LastSeenPlayerPatchScope {
+                    upsert: vec![LastSeenPlayerUpsert {
+                        data: Some(offline),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            sanitize_player_report(
+                ProtocolProfile::negotiate(version, "0.6.1").unwrap(),
+                trusted,
+                &mut report,
+            );
+            let players = report.players_replace.unwrap().players;
+            assert_eq!(players["p"].x, 7.0);
+            assert_eq!(players["p"].relation_override, expected);
+            assert_eq!(
+                report.players_patch.unwrap().upsert[0]
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .relation_override,
+                expected
+            );
+            assert_eq!(
+                report.last_seen_players_replace.unwrap().players["q"].relation_override,
+                expected
+            );
+            assert_eq!(
+                report.last_seen_players_patch.unwrap().upsert[0]
+                    .data
+                    .as_ref()
+                    .unwrap()
+                    .relation_override,
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn inbound_report_is_sanitized_to_the_negotiated_epoch() {
         let mut report = PlayerReportBundle {
             battle_map_observation: Some(BattleMapObservation {
@@ -809,6 +942,7 @@ mod tests {
         };
         sanitize_player_report(
             ProtocolProfile::negotiate("0.6.1", "0.6.1").expect("supported"),
+            false,
             &mut report,
         );
         assert!(report.battle_map_observation.unwrap().mode.is_none());
