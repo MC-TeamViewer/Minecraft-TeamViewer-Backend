@@ -5,6 +5,12 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。Backend 版本与网络协议版本分别演进；版本标题中的
 `protoX.Y.Z` 表示该 Backend 发布时使用的协议版本，而不是 Backend 版本的一部分。
 
+## 未发布
+
+- WebSocket 和 WebTransport 支持根路径 `/`，由已有首帧握手区分身份，保留历史路径。请先升级后端再切换客户端。
+- WebTransport 对不支持的路径返回 HTTP 404。WebMap 与 Player 在协议协商失败时均返回具体拒绝原因。
+- 修复 QUIC 位置乱序和旧连接事件串扰。协议升级至 `0.9.2`，支持 UUID 来源和可信位置源的敌对标记，最低兼容版本仍为 `0.6.1`。
+
 ## [1.2.0-alpha.15-proto0.9.0] - 2026-11-25
 
 ### 修复

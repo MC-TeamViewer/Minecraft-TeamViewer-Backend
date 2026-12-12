@@ -23,12 +23,13 @@ TeamViewRelay 的 Rust 后端服务。它接收 Minecraft 客户端上报的数�
 
 ## 快速启动
 
-推荐直接使用 Docker Compose：
+使用 Docker Compose 从当前源码启动，确保包含根路径支持：
 
 ```bash
 export TEAMVIEWER_ADMIN_USERNAME=admin
 export TEAMVIEWER_ADMIN_PASSWORD=please-change-me
-docker compose up -d
+export TEAMVIEWER_IMAGE=teamviewrelay-backend:local
+docker compose up -d --build
 curl --fail http://127.0.0.1:8765/health
 ```
 
@@ -42,6 +43,9 @@ curl --fail http://127.0.0.1:8765/health
 标准业务入口为 `/`，使用已有 Protobuf 首帧握手识别身份，无额外探测或重定向。新增能力通过握手协商，不增加角色专属路径。
 历史兼容（Legacy）：WS `/mc-client`、`/playeresp` 仅接受 Player 握手，`/web-map/ws`、`/adminws` 仅接受 WebMap 握手；
 WT 保留 `/web-map/wt`。请先升级后端，再切换客户端。管理接口保持独立。
+
+WT 使用 `https://host:8766`，不要追加 WS 专用的 `/mc-client`。不支持的 WT 路径在 CONNECT 阶段返回 HTTP 404。
+连接建立后，若 Player 或 WebMap 协议版本不兼容，后端通过 `HandshakeAck` 返回 `ready=false` 和 `reject_reason`。
 
 ## 协议兼容矩阵
 
@@ -78,13 +82,17 @@ WT 保留 `/web-map/wt`。请先升级后端，再切换客户端。管理接口
 docker build -t teamviewrelay-backend:local .
 ```
 
-已发布镜像：
+也可使用 GitHub Actions 构建的 GHCR 镜像。生产部署建议固定成功构建的 `sha-<短提交号>` 标签，
+例如以下版本支持根入口和 WebTransport 路径错误提示：
 
-```text
-professornuo/teamviewrelay-rust:v1.2.0-alpha.11-proto0.9.0
+```bash
+export TEAMVIEWER_IMAGE=ghcr.io/mc-teamviewer/minecraft-teamviewer-backend:sha-79d7ed8
+docker compose pull backend
+docker compose up -d --no-build
 ```
 
-`docker-compose.yml` 默认使用该版本，并将 SQLite 数据目录挂载到宿主机的 `./data-rust`。
+`docker-compose.yml` 未设置 `TEAMVIEWER_IMAGE` 时仍默认使用旧版镜像，不支持根入口。
+SQLite 数据目录挂载到宿主机的 `./data-rust`。
 
 ### 内存与 CPU Debug 镜像
 
@@ -95,7 +103,7 @@ docker compose -f docker-compose.yml -f docker-compose.memory-debug.yml up -d --
 docker compose logs -f backend
 ```
 
-它对应镜像 tag `v1.2.0-alpha.2-memory-debug-proto0.8.0`，每 10 秒把资源快照写入
+Debug 镜像可通过 `TEAMVIEWER_DEBUG_IMAGE` 指定。服务每 10 秒把资源快照写入
 `./data-rust/memory-debug/samples-YYYY-MM-DD.jsonl`，heap 原始 dump、pprof、手动 CPU pprof 和 SVG
 火焰图写入 `./data-rust/memory-debug/profiles/`。首次 heap profile 默认在启动 2 分钟后生成；内存相对
 上次 profile 增长 8 MiB 时会自动追加抓取。heap 的符号解析由一次性子进程完成，解析缓存不会进入
@@ -387,6 +395,7 @@ config/server_state_config.toml
 
 ```text
 third_party/TeamViewRelay-Protocol/proto/teamviewer/v1/teamviewer.proto
+third_party/TeamViewRelay-Protocol/proto/teamviewer/door/v1/door.proto
 ```
 
 仓库不会复制或手改 `.proto`。Rust binding 由 `build.rs` 在 Cargo 构建时生成到 `OUT_DIR`，不提交生成产物。
