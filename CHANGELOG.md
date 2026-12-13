@@ -7,9 +7,23 @@
 
 ## 未发布
 
+## [1.2.0-proto0.9.2] - 2026-12-14
+
+补发 2026-12-13 的配套后端（基准提交 `6d16d63`），适配 Mod `v0.10.0-proto0.9.2` 与网页脚本 `v0.5.1-proto0.9.2`。本版不含后续开发的房间管理、云配置、正版认证或快捷标点响应。
+
+### 自上次 GitHub 正式版以来
+
+- 新增可选的裸 QUIC 与 WebTransport 入口，和 WebSocket 共用业务处理。支持可靠流、上下行位置数据报、下行 Zstd 与字典协商。
+- 改进网页地图状态同步、外部 Tab 数据和历史目录迁移；修复 Tab 历史增量表持续增长，清理孤立版本记录，补充断连诊断。
 - WebSocket 和 WebTransport 支持根路径 `/`，由已有首帧握手区分身份，保留历史路径。请先升级后端再切换客户端。
 - WebTransport 对不支持的路径返回 HTTP 404。WebMap 与 Player 在协议协商失败时均返回具体拒绝原因。
 - 修复 QUIC 位置乱序和旧连接事件串扰。协议升级至 `0.9.2`，支持 UUID 来源和可信位置源的敌对标记，最低兼容版本仍为 `0.6.1`。
+
+### 部署与升级
+
+1. 停服备份数据目录（Compose 默认 `./data-rust`）。设置独立的 `TEAMVIEWER_ADMIN_USERNAME` 和强随机 `TEAMVIEWER_ADMIN_PASSWORD`，不要沿用默认密码。限制管理端和公开快照的网络访问；房间号不是访问凭据。
+2. 使用本标签构建或显式指定对应的 GHCR 版本镜像。原 Compose 默认镜像较旧，不要直接沿用。启用 QUIC 或 WebTransport 前另行配置证书与 UDP 端口。
+3. 检查 `/health` 的 `buildVersion` 为 `team-view-relay-rust-v1.2.0-proto0.9.2`，再迁移客户端。回退请同时恢复升级前备份。
 
 ## [1.2.0-alpha.15-proto0.9.0] - 2026-11-25
 
